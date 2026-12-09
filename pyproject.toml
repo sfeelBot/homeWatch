@@ -1,0 +1,26 @@
+[project]
+name = "homewatch"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "opencv-python-headless<5",
+    "pyrealsense2",
+    "webrtcvad-wheels",
+    "sounddevice",
+    "fastapi",
+    "uvicorn",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-cov"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["homewatch"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

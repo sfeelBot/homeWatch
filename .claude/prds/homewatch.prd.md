@@ -24,7 +24,7 @@ Know right away, from anywhere, when someone is in the house while nobody should
 ## Locked decisions
 | Decision | Choice | Reason |
 |---|---|---|
-| Camera | Intel RealSense D435i via `pyrealsense2` | Detected hardware (VID_8086 PID_0B3A) |
+| Camera | Intel RealSense D435i via `pyrealsense2` (depth detection); **any plain 2D webcam must also work** (OpenCV, motion + HOG person confirm). `auto` picks RealSense, else webcam | Detected hardware (VID_8086 PID_0B3A); user requirement |
 | Mic | **Optional.** No mic attached now: audio detection off when no input device; depth-only must work alone. Device chosen in settings when one is added | D435i has no microphone; user has none |
 | Runtime | Python 3.12 venv | All wheels resolve on 3.12 (`pyrealsense2`, `webrtcvad-wheels`) |
 | Server | FastAPI + uvicorn, two listeners | Phone API vs. localhost admin separated |
@@ -38,9 +38,9 @@ Know right away, from anywhere, when someone is in the house while nobody should
 ## Delivery Milestones
 | # | Milestone | Status | Plan |
 |---|---|---|---|
-| M1 | Repo, PRD, process | in-progress | `.claude/plans/m1-repo.plan.md` |
-| M2 | Detection core (depth + audio), tested on synthetic frames | pending | |
-| M3 | Event store, phone API (REST + WebSocket + MJPEG), ntfy push | pending | |
+| M1 | Repo, PRD, process | done | `.claude/plans/m1-repo.plan.md` |
+| M2 | Detection core (depth + 2D + optional audio), tested on synthetic frames | done | `.claude/plans/m2-detection.plan.md` |
+| M3 | Event store, phone API (REST + WebSocket + MJPEG), ntfy push | in-progress | `.claude/plans/m3-server.plan.md` |
 | M4 | Localhost settings UI (design skills: impeccable / taste) | pending | |
 | M5 | Android app (Compose) | pending | |
 | M6 | Hardware integration (D435i + mic), Tailscale, autostart, hardening | pending | |

@@ -1,0 +1,162 @@
+"""Config dataclasses, JSON load/save, validation. Defaults suit D435i 848x480."""
+import json
+import math
+import os
+import types
+from dataclasses import dataclass, field, fields, asdict, is_dataclass
+from pathlib import Path
+
+DEFAULT_PATH = Path("data/config.json")
+FULL = (0.0, 0.0, 1.0, 1.0)
+
+
+@dataclass
+class CameraConfig:
+    mode: str = "auto"  # auto | realsense | webcam
+    webcam_index: int = 0
+    width: int = 848
+    height: int = 480
+    fps: int = 30
+
+
+@dataclass
+class DepthConfig:
+    roi: tuple = FULL  # normalized x0,y0,x1,y1
+    min_mm: int = 400
+    max_mm: int = 6000
+    delta_mm: int = 300  # how much closer than background counts as foreground
+    min_area_px: int = 4000
+    consecutive_frames: int = 5
+    warmup_frames: int = 30
+    learn_rate: float = 0.02
+    adopt_frames: int = 60  # stable valid frames before an unknown pixel joins the background
+    hold_frames: int = 10  # consecutive misses person survives
+
+
+@dataclass
+class RgbConfig:
+    roi: tuple = FULL
+    min_area_frac: float = 0.05  # of ROI area
+    consecutive_frames: int = 5
+    warmup_frames: int = 30
+    hold_frames: int = 10  # consecutive misses person survives
+    require_person: bool = False  # False: motion alone triggers (HOG untuned until real data)
+
+
+@dataclass
+class AudioConfig:
+    enabled: bool = False  # no mic by default; monitor sets it from device presence
+    device: str | None = None
+    aggressiveness: int = 2
+    min_rms: float = 300.0
+    window_frames: int = 33  # ~1 s of 30 ms frames
+    ratio: float = 0.6
+
+
+@dataclass
+class Config:
+    camera: CameraConfig = field(default_factory=CameraConfig)
+    depth: DepthConfig = field(default_factory=DepthConfig)
+    rgb: RgbConfig = field(default_factory=RgbConfig)
+    audio: AudioConfig = field(default_factory=AudioConfig)
+
+    def validate(self) -> None:
+        _check_types(self)
+        c, d, r, a = self.camera, self.depth, self.rgb, self.audio
+        _check(c.mode in ("auto", "realsense", "webcam"), "camera.mode")
+        _check(0 <= c.webcam_index <= 64, "camera.webcam_index")
+        _check(0 < c.width <= 8192 and 0 < c.height <= 8192, "camera.width/height")
+        _check(0 < c.fps <= 240, "camera.fps")
+        _check(0 <= d.min_mm < d.max_mm <= 65535, "depth.min_mm/max_mm")
+        _check(0 < d.delta_mm <= 65535, "depth.delta_mm")
+        _check(0 < d.min_area_px <= c.width * c.height, "depth.min_area_px")
+        _check(1 <= d.consecutive_frames <= 1000, "depth.consecutive_frames")
+        _check(1 <= r.consecutive_frames <= 1000, "rgb.consecutive_frames")
+        _check(0 <= d.warmup_frames <= 120 and 0 <= r.warmup_frames <= 1000, "warmup_frames")
+        _check(0 < d.learn_rate <= 1, "depth.learn_rate")
+        _check(1 <= d.adopt_frames <= 10000, "depth.adopt_frames")
+        _check(0 <= d.hold_frames <= 1000 and 0 <= r.hold_frames <= 1000, "hold_frames")
+        _check(0 < r.min_area_frac <= 1, "rgb.min_area_frac")
+        _check(_roi_ok(d.roi), "depth.roi")
+        _check(_roi_ok(r.roi), "rgb.roi")
+        _check(a.aggressiveness in (0, 1, 2, 3), "audio.aggressiveness")
+        _check(0 <= a.min_rms <= 32768, "audio.min_rms")
+        _check(1 <= a.window_frames <= 1000, "audio.window_frames")
+        _check(0 < a.ratio <= 1, "audio.ratio")
+
+    def save(self, path=DEFAULT_PATH) -> None:
+        """Atomic write: temp file in same dir, fsync, os.replace."""
+        self.validate()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(asdict(self), f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+
+
+def _check(ok: bool, name: str) -> None:
+    if not ok:
+        raise ValueError(f"invalid config value: {name}")
+
+
+def _num(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _roi_ok(roi) -> bool:
+    if not isinstance(roi, tuple) or len(roi) != 4 or not all(_num(v) for v in roi):
+        return False
+    x0, y0, x1, y1 = roi
+    return 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1
+
+
+def _check_types(obj, path="") -> None:
+    """Exact types per field: no bool-as-int, no float-as-int, floats finite."""
+    for f in fields(obj):
+        v, t, name = getattr(obj, f.name), f.type, path + f.name
+        if is_dataclass(v):
+            _check_types(v, name + ".")
+            continue
+        if t is bool or t is int:
+            ok = type(v) is t
+        elif t is float:
+            ok = _num(v)
+        elif t is str:
+            ok = isinstance(v, str)
+        elif isinstance(t, types.UnionType):  # str | None
+            ok = v is None or isinstance(v, str)
+        else:  # roi tuple, content checked in _roi_ok
+            ok = isinstance(v, tuple)
+        _check(ok, name + " (type)")
+
+
+def _merge(obj, data):
+    """Copy known keys from dict into dataclass instance; ignore the rest."""
+    if not isinstance(data, dict):
+        return
+    for f in fields(obj):
+        if f.name not in data:
+            continue
+        cur = getattr(obj, f.name)
+        if is_dataclass(cur):
+            _merge(cur, data[f.name])
+        else:
+            v = data[f.name]
+            setattr(obj, f.name, tuple(v) if isinstance(cur, tuple) and isinstance(v, list) else v)
+
+
+def load(path=DEFAULT_PATH) -> Config:
+    cfg = Config()
+    path = Path(path)
+    if path.exists():
+        try:
+            _merge(cfg, json.loads(path.read_text(encoding="utf-8")))
+        except OSError as e:
+            raise ValueError(f"config unreadable: {e}") from e
+        except json.JSONDecodeError as e:
+            raise ValueError(f"config is not valid JSON: {e}") from e
+    cfg.validate()
+    return cfg
