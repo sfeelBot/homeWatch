@@ -102,7 +102,7 @@ def test_rgb_used_when_color_only(tmp_path):
 
 def test_no_camera_status_and_loop_survives(tmp_path):
     m = Monitor(Config(), EventStore(tmp_path))
-    assert m.status() == {"camera": None, "mic": None, "armed": True, "fps": 0.0}
+    assert m.status() == {"camera": None, "mic": None, "armed": True, "fps": 0.0, "api": "up"}
     assert m.step() is False and m.live_jpeg() is None
     m.start()
     m.close()
@@ -129,6 +129,43 @@ def test_live_jpeg_is_encoded_once_per_new_frame(tmp_path, monkeypatch):
     m.step()
     assert m.live_jpeg() == m.live_jpeg()
     assert len(calls) == 1
+
+
+def test_live_jpeg_reencodes_when_a_new_frame_arrives(tmp_path, monkeypatch):
+    m, *_ = make(tmp_path, [False, False])
+    calls = []
+    original = mon.to_jpeg
+    monkeypatch.setattr(mon, "to_jpeg", lambda *args: calls.append(1) or original(*args))
+    m.step()
+    m.live_jpeg(); m.live_jpeg()
+    assert len(calls) == 1  # same frame: one encode
+    m.step()
+    m.live_jpeg(); m.live_jpeg()
+    assert len(calls) == 2  # new frame: re-encoded once
+
+
+def test_relearn_resets_detectors_on_next_frame_only(tmp_path):
+    m, *_ = make(tmp_path, [False, False])
+    resets = []
+    m._depth.reset = lambda: resets.append("d")
+    m._rgb.reset = lambda: resets.append("r")
+    m.relearn()
+    assert resets == []  # request thread never touches detectors
+    m.step()
+    assert resets == ["d", "r"]
+    m.step()
+    assert resets == ["d", "r"]
+
+
+def test_apply_swaps_sections_without_reset_and_rebuilds_notifier(tmp_path):
+    m, *_ = make(tmp_path, [False])
+    m._depth.reset = lambda: (_ for _ in ()).throw(AssertionError("reset"))
+    new = Config()
+    new.depth.delta_mm = 123
+    new.ntfy.topic = "t" * 20
+    m.apply(new)
+    assert m.cfg is new and m._depth.cfg is new.depth and m._rgb.cfg is new.rgb
+    assert m._notifier._topic == "t" * 20
 
 
 class Voice:

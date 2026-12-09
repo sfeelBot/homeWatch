@@ -9,6 +9,7 @@ from .config import Config
 from .detect_audio import make_voice_detector
 from .detect_depth import DepthDetector
 from .detect_rgb import RgbDetector
+from .notify import Notifier
 from .sources import open_mic
 
 log = logging.getLogger(__name__)
@@ -56,12 +57,26 @@ class Monitor:
         self._prev, self._last = {}, {}
         self._frames, self._fps, self._fps_t = 0, 0.0, clock()
         self._stop = threading.Event()
+        self._relearn = threading.Event()
+        self.api = "up"  # "down" if the phone API failed to bind (set by __main__)
         self._thread = None
 
     def status(self) -> dict:
         camera = None if self._source is None else (self._kind or "starting")
         return {"camera": camera, "mic": None if self._mic is None else "on",
-                "armed": self.armed, "fps": round(self._fps, 1)}
+                "armed": self.armed, "fps": round(self._fps, 1), "api": self.api}
+
+    def apply(self, cfg: Config) -> None:
+        """Hot-swap settings. Detectors read their section every frame, so swapping the
+        reference is enough; they are never reset (that would relearn the background)."""
+        notifier = Notifier(cfg.ntfy.url, cfg.ntfy.topic)  # the only step that can fail: first
+        self._depth.cfg, self._rgb.cfg = cfg.depth, cfg.rgb
+        self._notifier = notifier
+        self.cfg = cfg
+
+    def relearn(self) -> None:
+        """Ask for a fresh background; the monitor thread does it on its next frame."""
+        self._relearn.set()
 
     @property
     def armed(self):
@@ -99,6 +114,12 @@ class Monitor:
         return did
 
     def _on_frame(self, depth, bgr):
+        if self._relearn.is_set():
+            self._relearn.clear()
+            self._depth.reset()
+            self._rgb.reset()
+            self._prev.clear()
+            log.info("background relearn requested")
         self._latest = (depth, bgr)
         now = self._clock()
         self._frames += 1

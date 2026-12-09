@@ -84,12 +84,22 @@ async def mjpeg_frames(monitor, fps, disconnected):
         await asyncio.sleep(1.0 / fps)
 
 
-async def _limited_frames(limit, monitor, fps, disconnected):
-    try:
-        async for part in mjpeg_frames(monitor, fps, disconnected):
-            yield part
-    finally:
-        limit.release()
+class SlotResponse(StreamingResponse):
+    """Streaming response that owns one ConnectionLimit slot. The release lives in __call__'s
+    finally, not in the body generator: a request aborted before the body starts never runs a
+    generator's finally block, which used to leak the slot."""
+
+    def __init__(self, limit, monitor, fps, is_disconnected, **kwargs):
+        # the caller already acquired the slot, so it could answer 429 first
+        super().__init__(mjpeg_frames(monitor, fps, is_disconnected),
+                         media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}", **kwargs)
+        self._limit = limit
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._limit.release()
 
 
 def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5) -> FastAPI:
@@ -110,6 +120,7 @@ def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5) -> Fas
             raise HTTPException(401, "unauthorized", headers={"WWW-Authenticate": "Bearer"})
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.streams = streams
 
     @app.get("/api/status", dependencies=[Depends(auth)])
     def status():
@@ -131,10 +142,8 @@ def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5) -> Fas
     async def live(request: Request):
         if not streams.acquire():
             raise HTTPException(429, "too many live streams")
-        return StreamingResponse(
-            _limited_frames(streams, monitor, live_fps, request.is_disconnected),
-            media_type=f"multipart/x-mixed-replace; boundary={BOUNDARY}",
-            headers={"Cache-Control": "no-store"})
+        return SlotResponse(streams, monitor, live_fps, request.is_disconnected,
+                            headers={"Cache-Control": "no-store"})
 
     @app.post("/api/arm", dependencies=[Depends(auth)])
     def arm(body: ArmBody):
@@ -161,7 +170,8 @@ def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5) -> Fas
 
         async def receive():
             while True:
-                await websocket.receive()
+                if (await websocket.receive())["type"] == "websocket.disconnect":
+                    return
 
         try:
             tasks = {asyncio.create_task(send()), asyncio.create_task(receive())}
@@ -179,11 +189,26 @@ def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5) -> Fas
     return app
 
 
-def make_admin_app(admin_port: int = 8791) -> FastAPI:
+ADMIN_HEADERS = {
+    "Content-Security-Policy": "default-src 'self'; img-src 'self' data:; script-src 'self'; "
+                               "object-src 'none'; frame-ancestors 'none'; base-uri 'none'; "
+                               "form-action 'self'",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Cross-Origin-Resource-Policy": "same-origin",
+}
+
+
+def make_admin_app(admin_port: int = 8791, config_path=None, monitor=None, store=None,
+                   token: str | None = None, running=None) -> FastAPI:
+    """Without `monitor` only the boundary + /admin/health exist (used by boundary tests)."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"localhost:{admin_port}", f"127.0.0.1:{admin_port}"}
     origins = {f"http://localhost:{admin_port}", f"http://127.0.0.1:{admin_port}"}
     unsafe = {"POST", "PUT", "PATCH", "DELETE"}
+    csrf = secrets.token_urlsafe(32)  # per process, embedded in the page, sent as X-Admin-Token
+    app.state.csrf = csrf
 
     @app.middleware("http")
     async def localhost_only(request: Request, call_next):
@@ -192,12 +217,25 @@ def make_admin_app(admin_port: int = 8791) -> FastAPI:
         if (request.headers.get("host", "") not in hosts
                 or origin is not None and origin not in origins
                 or request.method in unsafe and origin not in origins
-                or fetch_site is not None and fetch_site not in ("same-origin", "none")):
-            return JSONResponse({"detail": "forbidden"}, status_code=403)
-        return await call_next(request)
+                or fetch_site is not None and fetch_site not in ("same-origin", "none")
+                or request.method in unsafe
+                and not _ok(csrf, request.headers.get("x-admin-token"))):
+            response = JSONResponse({"detail": "forbidden"}, status_code=403)
+        else:
+            try:
+                response = await call_next(request)
+            except Exception:  # still answer with the security headers, never a bare 500
+                log.exception("admin request failed")
+                response = JSONResponse({"detail": "internal error"}, status_code=500)
+        for k, v in ADMIN_HEADERS.items():
+            response.headers[k] = v
+        return response
 
     @app.get("/admin/health")
     def health():
         return {"ok": True}
 
+    if monitor is not None:
+        from .admin import AdminState, register
+        register(app, AdminState(config_path, running, monitor, store, token), csrf)
     return app

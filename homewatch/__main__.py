@@ -38,14 +38,27 @@ def ensure_token(data_dir: Path) -> str:
 
 
 class _Server(uvicorn.Server):
+    on_fail = None  # set for the API server: a bind failure must not kill monitor + admin
+
     def capture_signals(self):  # main() owns SIGINT/SIGTERM for both servers
         return contextlib.nullcontext()
 
+    async def serve(self, sockets=None):
+        try:
+            await super().serve(sockets)
+        except SystemExit:  # uvicorn calls sys.exit when it cannot bind
+            if self.on_fail is None:
+                raise
+            log.error("server on port %s failed to start", self.config.port)
+            self.on_fail()
 
-def _server(app, host, port):
+
+def _server(app, host, port, on_fail=None):
     # access_log off: the WebSocket token travels in the query string
-    return _Server(uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False,
-                                   server_header=False))
+    server = _Server(uvicorn.Config(app, host=host, port=port, log_level="warning",
+                                    access_log=False, server_header=False))
+    server.on_fail = on_fail
+    return server
 
 
 async def serve(servers):
@@ -75,10 +88,14 @@ def main(argv=None):
         notifier = Notifier(cfg.ntfy.url, cfg.ntfy.topic)
         monitor = Monitor(cfg, store, cam, voice, mic, notifier=notifier, on_event=hub.publish)
         monitor.start()
+        def api_down():
+            monitor.api = "down"
+
         servers = [
             _server(make_api_app(token, monitor, store, hub, cfg.server.live_fps),
-                    cfg.server.api_host, cfg.server.api_port),
-            _server(make_admin_app(cfg.server.admin_port), "127.0.0.1", cfg.server.admin_port),
+                    cfg.server.api_host, cfg.server.api_port, on_fail=api_down),
+            _server(make_admin_app(cfg.server.admin_port, data_dir / "config.json", monitor,
+                                   store, token, cfg), "127.0.0.1", cfg.server.admin_port),
         ]
         asyncio.run(serve(servers))
     finally:

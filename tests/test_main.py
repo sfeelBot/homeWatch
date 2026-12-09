@@ -10,6 +10,13 @@ def test_token_created_once_and_printed_once(tmp_path, capsys):
     assert t not in capsys.readouterr().out
 
 
+def test_websocket_library_installed():
+    # uvicorn silently cannot serve /api/ws (the phone's live channel) without one of these;
+    # TestClient does not go through uvicorn, so only this check catches a missing dependency.
+    import importlib.util
+    assert any(importlib.util.find_spec(m) for m in ("websockets", "wsproto"))
+
+
 def test_main_wires_up_without_hardware(tmp_path, monkeypatch, capsys):
     from homewatch import __main__ as m
     seen = {}
@@ -57,6 +64,46 @@ def test_short_existing_token_is_rejected(tmp_path):
     (data / "token").write_text("short")
     with pytest.raises(ValueError, match="at least 32"):
         ensure_token(data)
+
+
+def test_api_bind_failure_is_contained_but_admin_failure_is_not(monkeypatch):
+    import asyncio
+    import uvicorn
+    from homewatch.__main__ import _server
+
+    async def die(self, sockets=None):
+        raise SystemExit(1)
+    monkeypatch.setattr(uvicorn.Server, "serve", die)
+    down = []
+    asyncio.run(_server(object(), "127.0.0.1", 8790, on_fail=lambda: down.append(1)).serve())
+    assert down == [1]
+    with pytest.raises(SystemExit):
+        asyncio.run(_server(object(), "127.0.0.1", 8791).serve())
+
+
+def test_main_marks_api_down_and_wires_admin(tmp_path, monkeypatch):
+    import asyncio
+    from homewatch import __main__ as m
+    seen = {}
+
+    async def fake_serve(servers):
+        seen["admin_paths"] = {r.path for r in servers[1].config.app.routes}
+        servers[0].on_fail()  # API failed to bind
+        seen["api"] = servers[1].config.app.state.csrf and m_monitor[0].api
+
+    m_monitor = []
+    real = m.Monitor
+
+    def spy(*a, **k):
+        mon = real(*a, **k)
+        m_monitor.append(mon)
+        return mon
+    monkeypatch.setattr(m, "Monitor", spy)
+    monkeypatch.setattr(m, "serve", fake_serve)
+    monkeypatch.setattr(m, "open_camera", lambda c: None)
+    monkeypatch.setattr(m, "open_audio", lambda c: (None, None))
+    m.main(["--data-dir", str(tmp_path)])
+    assert seen["api"] == "down" and "/admin/config" in seen["admin_paths"]
 
 
 def test_server_disables_identifying_header():

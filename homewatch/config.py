@@ -1,9 +1,12 @@
 """Config dataclasses, JSON load/save, validation. Defaults suit D435i 848x480."""
+import copy
 import json
 import ipaddress
 import math
 import os
 import re
+import secrets
+import socket
 import types
 from dataclasses import dataclass, field, fields, asdict, is_dataclass
 from pathlib import Path
@@ -134,6 +137,70 @@ class Config:
         os.replace(tmp, path)
 
 
+RESTART_PREFIXES = ("camera.", "server.", "audio.")  # read once at startup, not hot-appliable
+
+
+def new_topic() -> str:
+    """Fresh unguessable ntfy topic (matches the validator: 16-64 of [A-Za-z0-9_-])."""
+    return secrets.token_urlsafe(24)
+
+
+def bind_ok(host: str) -> bool:
+    """Can this machine bind `host` right now? (a bad api_host makes uvicorn sys.exit)"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((host, 0))
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def port_ok(host: str, port: int) -> bool:
+    """Is host:port free to bind right now? (a taken port makes uvicorn sys.exit)"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((host, port))
+        return True
+    except (OSError, ValueError, OverflowError):
+        return False
+
+
+def from_dict(base: Config, data) -> Config:
+    """Copy of `base` with `data` merged in. Unknown keys and wrong shapes raise ValueError
+    (field path only, never the value). Result is validated; `base` is never mutated."""
+    new = copy.deepcopy(base)
+    _strict_merge(new, data, "")
+    new.validate()
+    return new
+
+
+def _strict_merge(obj, data, path):
+    if not isinstance(data, dict):
+        raise ValueError(f"invalid config value: {path.rstrip('.') or 'config'} (expected object)")
+    known = {f.name for f in fields(obj)}
+    for key in data:
+        if key not in known:
+            raise ValueError(f"unknown config key: {path}{key}")
+    for f in fields(obj):
+        if f.name not in data:
+            continue
+        cur, v = getattr(obj, f.name), data[f.name]
+        if is_dataclass(cur):
+            _strict_merge(cur, v, path + f.name + ".")
+        else:
+            setattr(obj, f.name, tuple(v) if isinstance(cur, tuple) and isinstance(v, list) else v)
+
+
+def diff(a: Config, b: Config) -> list[str]:
+    """Dotted names of every leaf field whose value differs."""
+    out = []
+    for sec in fields(a):
+        sa, sb = getattr(a, sec.name), getattr(b, sec.name)
+        out += [f"{sec.name}.{f.name}" for f in fields(sa)
+                if getattr(sa, f.name) != getattr(sb, f.name)]
+    return out
+
+
 def _check(ok: bool, name: str) -> None:
     if not ok:
         raise ValueError(f"invalid config value: {name}")
@@ -163,7 +230,14 @@ def _ntfy_url_ok(url: str) -> bool:
     try:
         parsed = urlsplit(url)
         if parsed.scheme == "https":
-            return bool(parsed.hostname)
+            host = parsed.hostname
+            if not host:
+                return False
+            try:  # an IP literal must be public: no LAN / link-local / loopback targets
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                return True  # a name; DNS is not resolved here
+            return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified)
         return parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1")
     except ValueError:
         return False

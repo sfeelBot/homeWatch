@@ -28,8 +28,9 @@ Know right away, from anywhere, when someone is in the house while nobody should
 | Mic | **Optional.** No mic attached now: audio detection off when no input device; depth-only must work alone. Device chosen in settings when one is added | D435i has no microphone; user has none |
 | Runtime | Python 3.12 venv | All wheels resolve on 3.12 (`pyrealsense2`, `webrtcvad-wheels`) |
 | Server | FastAPI + uvicorn, two listeners | Phone API vs. localhost admin separated |
-| Phone API | `0.0.0.0:8765`, bearer token, reached over **Tailscale** only | No port forwarding, no public exposure |
-| Admin UI | `127.0.0.1:8766`, Host/Origin must be localhost | Security boundary |
+| Phone API | `127.0.0.1:8790` by default; set `server.api_host` to the PC's Tailscale `100.x` IP for the phone. Bearer token, never port-forwarded. Needs the `websockets` package for `/api/ws` | No LAN exposure; no public exposure |
+| Admin UI | `127.0.0.1:8791`, Host/Origin pinned to the admin port, CSRF token on non-GET | Security boundary |
+| Assumption | Single-user PC: any local process can read the admin CSRF token from `GET /` (accepted, documented in README "Network safety") | Browser attackers are blocked; local-process defence out of scope |
 | Push when app closed | ntfy (private random topic) | No Firebase setup |
 | Android | Kotlin + Jetpack Compose, foreground service + WebSocket | Personal sideload via `adb` |
 | Config | `data/config.json` (gitignored) | Local only |
@@ -41,7 +42,7 @@ Know right away, from anywhere, when someone is in the house while nobody should
 | M1 | Repo, PRD, process | done | `.claude/plans/m1-repo.plan.md` |
 | M2 | Detection core (depth + 2D + optional audio), tested on synthetic frames | done | `.claude/plans/m2-detection.plan.md` |
 | M3 | Event store, phone API (REST + WebSocket + MJPEG), ntfy push | done | `.claude/plans/m3-server.plan.md` |
-| M4 | Localhost settings UI (design skills: impeccable / taste) | pending | |
+| M4 | Localhost settings UI (design skills: impeccable / taste) + security gate | done | `.claude/plans/m4-admin-ui.plan.md` |
 | M5 | Android app (Compose) | pending | |
 | M6 | Hardware integration (D435i + mic), Tailscale, autostart, hardening | pending | |
 

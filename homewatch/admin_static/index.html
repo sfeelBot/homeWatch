@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="admin-token" content="{{ADMIN_TOKEN}}">
+<meta name="color-scheme" content="light dark">
+<title>homeWatch 설정</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2' y='4' width='12' height='9' rx='1.5' fill='none' stroke='%230f6b5c' stroke-width='1.6'/%3E%3Ccircle cx='8' cy='8.5' r='2' fill='%230f6b5c'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="top">
+  <div class="top-in">
+    <h1>homeWatch</h1>
+    <div class="arm">
+      <span id="arm-state" class="state" data-on="false"><span class="dot" aria-hidden="true"></span><span id="arm-text">확인 중</span></span>
+      <button type="button" id="arm-btn" class="btn">해제</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div id="restart" class="notice" role="status" hidden></div>
+
+  <div class="stage">
+    <section aria-labelledby="h-live">
+      <h2 id="h-live" class="sr">라이브</h2>
+      <div class="frame" id="frame">
+        <span class="nosignal" id="nosignal">카메라 신호 없음</span>
+        <img id="live" alt="카메라 라이브 화면">
+        <div class="roi" id="roi" hidden></div>
+      </div>
+      <p class="hint">화면을 드래그해 감지 구역을 그립니다. 숫자로 직접 입력해도 됩니다. 화면의 상자는 저장하기 전까지 미리보기이며, 저장해야 적용됩니다.</p>
+      <div class="actions">
+        <button type="button" class="btn" id="roi-reset">구역 초기화</button>
+      </div>
+    </section>
+
+    <section aria-labelledby="h-status" class="status">
+      <h2 id="h-status">상태</h2>
+      <dl>
+        <div><dt>카메라</dt><dd id="st-camera">-</dd></div>
+        <div><dt>마이크</dt><dd id="st-mic">-</dd></div>
+        <div><dt>초당 프레임</dt><dd id="st-fps">-</dd></div>
+        <div><dt>폰 API 주소</dt><dd id="st-api">-</dd></div>
+      </dl>
+      <div class="actions stack">
+        <button type="button" class="btn" id="relearn">배경 다시 학습 (10초)</button>
+        <span id="relearn-msg" class="hint" role="status"></span>
+      </div>
+    </section>
+  </div>
+
+  <form id="form" novalidate>
+    <section class="sec" aria-labelledby="h-detect">
+      <div class="sec-head">
+        <h2 id="h-detect">감지</h2>
+        <p>값을 바꿔도 배경 학습은 다시 시작되지 않습니다.</p>
+      </div>
+      <div class="body">
+        <fieldset class="group">
+          <legend>깊이 카메라</legend>
+          <div class="fields">
+            <label class="f"><span>최소 크기</span><span class="ctl"><input type="number" inputmode="numeric" step="100" min="1" data-path="depth.min_area_px"><span class="u">픽셀</span></span></label>
+            <label class="f"><span>가까운 한계</span><span class="ctl"><input type="number" inputmode="numeric" step="50" min="0" data-path="depth.min_mm"><span class="u">mm</span></span></label>
+            <label class="f"><span>먼 한계</span><span class="ctl"><input type="number" inputmode="numeric" step="50" min="1" data-path="depth.max_mm"><span class="u">mm</span></span></label>
+            <label class="f"><span>민감도</span><span class="ctl"><input type="number" inputmode="numeric" step="10" min="1" data-path="depth.delta_mm"><span class="u">mm</span></span></label>
+            <label class="f"><span>연속 프레임</span><span class="ctl"><input type="number" inputmode="numeric" min="1" data-path="depth.consecutive_frames"><span class="u">장</span></span></label>
+          </div>
+          <p class="hint">민감도는 배경보다 얼마나 가까워야 사람으로 볼지 정합니다.</p>
+        </fieldset>
+        <fieldset class="group">
+          <legend>일반 카메라</legend>
+          <div class="fields">
+            <label class="f"><span>최소 크기</span><span class="ctl"><input type="number" inputmode="decimal" step="0.01" min="0.01" max="1" data-path="rgb.min_area_frac"><span class="u">화면 비율</span></span></label>
+            <label class="f"><span>연속 프레임</span><span class="ctl"><input type="number" inputmode="numeric" min="1" data-path="rgb.consecutive_frames"><span class="u">장</span></span></label>
+          </div>
+        </fieldset>
+        <fieldset class="group roi-fields">
+          <legend>감지 구역</legend>
+          <div class="fields four">
+            <label class="f"><span>왼쪽</span><span class="ctl"><input type="number" inputmode="numeric" min="0" max="100" data-roi="0"><span class="u">%</span></span></label>
+            <label class="f"><span>위</span><span class="ctl"><input type="number" inputmode="numeric" min="0" max="100" data-roi="1"><span class="u">%</span></span></label>
+            <label class="f"><span>오른쪽</span><span class="ctl"><input type="number" inputmode="numeric" min="0" max="100" data-roi="2"><span class="u">%</span></span></label>
+            <label class="f"><span>아래</span><span class="ctl"><input type="number" inputmode="numeric" min="0" max="100" data-roi="3"><span class="u">%</span></span></label>
+          </div>
+          <p class="hint" id="roi-hint">화면 대비 비율입니다. 왼쪽은 오른쪽보다, 위는 아래보다 작아야 합니다.</p>
+        </fieldset>
+      </div>
+    </section>
+
+    <section class="sec" aria-labelledby="h-notify">
+      <div class="sec-head">
+        <h2 id="h-notify">알림</h2>
+        <p>푸시 토픽은 비밀번호처럼 다루세요. 여기에는 가려서 표시됩니다.</p>
+      </div>
+      <div class="body">
+        <div class="fields">
+          <label class="f"><span>쿨다운</span><span class="ctl"><input type="number" inputmode="numeric" min="0" data-path="alerts.cooldown_s"><span class="u">초</span></span></label>
+          <label class="f"><span>보관할 이벤트</span><span class="ctl"><input type="number" inputmode="numeric" min="1" data-path="alerts.snapshot_keep"><span class="u">개</span></span></label>
+          <label class="f wide"><span>푸시 주소</span><span class="ctl"><input type="url" data-path="ntfy.url" autocomplete="off" spellcheck="false"></span>
+            <span class="hint" id="url-hint">주소의 호스트를 바꾸면 푸시 토픽이 지워지므로 새로 만들어야 합니다.</span></label>
+          <div class="f wide">
+            <span id="topic-label">푸시 토픽</span>
+            <div class="inline">
+              <output id="topic" aria-labelledby="topic-label">-</output>
+              <button type="button" class="btn" id="topic-new">새로 만들기</button>
+            </div>
+          </div>
+          <label class="check wide"><input type="checkbox" data-path="alerts.armed"> 프로그램을 시작할 때 감시를 켠다 <span class="hint">(지금 상태는 위쪽 버튼으로 바꿉니다)</span></label>
+        </div>
+      </div>
+    </section>
+  </form>
+
+  <section class="sec" aria-labelledby="h-pair">
+    <div class="sec-head">
+      <h2 id="h-pair">폰 연결</h2>
+      <p>폰 앱에 아래 주소와 토큰을 입력합니다.</p>
+    </div>
+    <div class="body">
+      <div class="fields">
+        <div class="f wide"><span>API 주소</span><output id="pair-url">-</output></div>
+        <div class="f wide">
+          <span id="tok-label">토큰</span>
+          <div class="inline">
+            <output id="pair-token" aria-labelledby="tok-label" class="secret">숨김</output>
+            <button type="button" class="btn" id="tok-show" aria-pressed="false">보기</button>
+            <button type="button" class="btn" id="tok-copy" disabled>복사</button>
+            <span id="tok-msg" class="hint" role="status"></span>
+          </div>
+        </div>
+        <div class="f wide">
+          <span id="nt-label">푸시 구독 주소</span>
+          <div class="inline">
+            <output id="pair-ntfy" aria-labelledby="nt-label" class="secret">숨김</output>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="sec" aria-labelledby="h-events">
+    <div class="sec-head">
+      <h2 id="h-events">최근 이벤트</h2>
+    </div>
+    <ol id="events" class="events"></ol>
+  </section>
+</main>
+
+<div class="savebar">
+  <div class="savebar-in">
+    <span id="save-msg" role="status" aria-live="polite"></span>
+    <button type="button" class="btn" id="revert">되돌리기</button>
+    <button type="submit" class="btn primary" id="save" form="form">저장</button>
+  </div>
+</div>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

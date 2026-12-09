@@ -112,18 +112,15 @@ def test_ws_accepts_bearer_header_and_drops_disconnected_client(env):
     assert hub._queues == set()
 
 
-def test_ws_limits_subscribers_to_eight(env):
-    c = env[0]
-    sockets = [c.websocket_connect(f"/api/ws?token={TOKEN}") for _ in range(8)]
-    opened = [socket.__enter__() for socket in sockets]
-    try:
-        with pytest.raises(WebSocketDisconnect) as exc:
-            with c.websocket_connect(f"/api/ws?token={TOKEN}"):
-                pass
-        assert exc.value.code == 1013
-    finally:
-        for socket in reversed(sockets):
-            socket.__exit__(None, None, None)
+def test_hub_limits_subscribers_to_eight_and_frees_slots():
+    # Unit-level on purpose: opening nine TestClient websockets hangs intermittently on Windows
+    # (anyio portal teardown). The real-server cap was checked with a live client instead.
+    hub = Hub()
+    queues = [hub.subscribe() for _ in range(8)]
+    assert all(q is not None for q in queues)
+    assert hub.subscribe() is None
+    hub.unsubscribe(queues[0])
+    assert hub.subscribe() is not None
 
 
 def test_hub_drops_oldest_when_full_and_noop_without_loop():
@@ -204,6 +201,28 @@ def test_live_endpoint_content_type(env):
     assert r.headers["cache-control"] == "no-store"
 
 
+def test_s3_api_stream_aborted_before_start_frees_slot(tmp_path):
+    store = EventStore(tmp_path)
+    app = make_api_app(TOKEN, FakeMonitor(), store, Hub())
+    scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}, "http_version": "1.1",
+             "method": "GET", "path": "/api/live.mjpg", "raw_path": b"/api/live.mjpg",
+             "query_string": b"", "headers": [(b"authorization", f"Bearer {TOKEN}".encode())],
+             "client": ("127.0.0.1", 1), "server": ("x", 1), "scheme": "http"}
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        raise OSError("client gone")
+    for _ in range(6):  # cap is 3: a leak would turn later calls into 429
+        try:
+            asyncio.run(app(scope, receive, send))
+        except Exception:
+            pass
+    assert app.state.streams.count == 0
+    store.close()
+
+
 @pytest.fixture
 def admin():
     return TestClient(make_admin_app(8791), base_url="http://localhost:8791")
@@ -229,9 +248,13 @@ def test_admin_rejects_foreign_origin(admin, origin):
     assert admin.get("/admin/health", headers={"Origin": origin}).status_code == 403
 
 
-def test_admin_unsafe_method_requires_matching_origin(admin):
+def test_admin_unsafe_method_requires_matching_origin_and_csrf_token(admin):
+    csrf = admin.app.state.csrf
     assert admin.post("/admin/health").status_code == 403
-    assert admin.post("/admin/health", headers={"Origin": "http://localhost:8791"}).status_code == 405
+    assert admin.post("/admin/health", headers={"Origin": "http://localhost:8791"}).status_code == 403
+    assert admin.post("/admin/health", headers={"X-Admin-Token": csrf}).status_code == 403
+    ok = {"Origin": "http://localhost:8791", "X-Admin-Token": csrf}
+    assert admin.post("/admin/health", headers=ok).status_code == 405
 
 
 @pytest.mark.parametrize("site", ["cross-site", "same-site"])

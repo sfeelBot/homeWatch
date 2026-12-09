@@ -10,6 +10,7 @@ dependencies = [
     "sounddevice",
     "fastapi",
     "uvicorn",
+    "websockets",  # uvicorn serves /api/ws only when a WebSocket library is installed
 ]
 
 [project.optional-dependencies]
@@ -21,6 +22,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["homewatch"]
+
+[tool.setuptools.package-data]
+homewatch = ["admin_static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
