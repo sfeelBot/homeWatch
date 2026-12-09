@@ -37,6 +37,8 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.ui)
+    implementation(libs.okhttp)
 
     testImplementation(libs.junit)
+    testImplementation(libs.json)
 }
