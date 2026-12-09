@@ -1,45 +1,50 @@
 package dev.homewatch
 
+import android.content.pm.ApplicationInfo
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.safeDrawingPadding
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
-import androidx.compose.material3.Text
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
-import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
+import dev.homewatch.network.ApiClient
+import dev.homewatch.security.AndroidCredentialsStore
+import dev.homewatch.ui.ApiHomeWatchApi
+import dev.homewatch.ui.HomeWatchApp
+import dev.homewatch.ui.HomeWatchController
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
+    private lateinit var controller: HomeWatchController
+    private lateinit var worker: ExecutorService
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        setContent {
-            HomeWatchApp()
-        }
+        val allowEmulator = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
+        worker = Executors.newFixedThreadPool(3)
+        controller = HomeWatchController(
+            credentialsStore = AndroidCredentialsStore(this, allowEmulator),
+            apiFactory = { serverUrl, token -> ApiHomeWatchApi(ApiClient(serverUrl, token)) },
+            worker = worker,
+            ui = { command -> runOnUiThread(command) },
+            allowEmulator = allowEmulator,
+        )
+        setContent { HomeWatchApp(controller) }
     }
-}
 
-@Composable
-private fun HomeWatchApp() {
-    MaterialTheme(
-        colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme(),
-    ) {
-        Surface(modifier = Modifier.fillMaxSize()) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.safeDrawingPadding(),
-            ) {
-                Text(text = stringResource(R.string.app_name))
-            }
-        }
+    override fun onStart() {
+        super.onStart()
+        controller.onStart()
+    }
+
+    override fun onStop() {
+        controller.onStop()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        controller.close()
+        worker.shutdownNow()
+        super.onDestroy()
     }
 }

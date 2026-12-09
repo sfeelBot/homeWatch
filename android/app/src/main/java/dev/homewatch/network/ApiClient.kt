@@ -1,6 +1,7 @@
 package dev.homewatch.network
 
 import java.io.Closeable
+import java.util.concurrent.TimeUnit
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -19,6 +20,9 @@ class ApiClient(
     private val http = httpClient.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .build()
+    private val liveHttp = http.newBuilder()
+        .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
     fun status(): Status = getJson("/api/status", ApiJson::parseStatus)
@@ -46,7 +50,7 @@ class ApiClient(
     }
 
     fun openLive(): LiveStream {
-        val response = execute(request("/api/live.mjpg").get().build())
+        val response = execute(request("/api/live.mjpg").get().build(), liveHttp)
         val body = response.body
         val contentType = body?.contentType()
         val boundary = contentType?.parameter("boundary")
@@ -79,8 +83,8 @@ class ApiClient(
             }
         }
 
-    private fun execute(request: Request): Response {
-        val response = http.newCall(request).execute()
+    private fun execute(request: Request, client: OkHttpClient = http): Response {
+        val response = client.newCall(request).execute()
         if (!response.isSuccessful) {
             val code = response.code
             response.close()
