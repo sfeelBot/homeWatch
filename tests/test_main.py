@@ -131,3 +131,31 @@ def test_startup_failure_closes_open_resources(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="start failed"):
         m.main(["--data-dir", str(tmp_path)])
     assert closed == ["monitor", "store"]
+
+
+def test_monitor_construction_failure_closes_open_hardware(tmp_path, monkeypatch):
+    from homewatch import __main__ as m
+    closed = []
+
+    class Store:
+        def __init__(self, path): pass
+        def close(self): closed.append("store")
+
+    class Camera:
+        def close(self): closed.append("camera")
+
+    class Mic:
+        def stop(self): closed.append("mic stopped")
+        def close(self): closed.append("mic closed")
+
+    monkeypatch.setattr(m, "EventStore", Store)
+    monkeypatch.setattr(m, "open_camera", lambda cfg: Camera())
+    monkeypatch.setattr(m, "open_audio", lambda cfg: (object(), Mic()))
+    monkeypatch.setattr(
+        m, "Monitor", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("construct failed"))
+    )
+
+    with pytest.raises(RuntimeError, match="construct failed"):
+        m.main(["--data-dir", str(tmp_path)])
+
+    assert closed == ["camera", "mic stopped", "mic closed", "store"]

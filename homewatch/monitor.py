@@ -102,6 +102,8 @@ class Monitor:
         did = False
         if self._source is not None:
             got = self._source.read()
+            if self._stop.is_set():
+                return False
             if got is not None:
                 self._on_frame(*got)
                 did = True
@@ -142,9 +144,13 @@ class Monitor:
         now = self._clock()
         if now - self._last.get(kind, float("-inf")) < self.cfg.alerts.cooldown_s:
             return
-        self._last[kind] = now
         jpeg = self.live_jpeg()
-        ev = self.store.add(kind, source, detail, jpeg, keep=self.cfg.alerts.snapshot_keep)
+        try:
+            ev = self.store.add(kind, source, detail, jpeg, keep=self.cfg.alerts.snapshot_keep)
+        except Exception:
+            self._prev[kind] = False
+            raise
+        self._last[kind] = now
         log.info("event %s id=%s", kind, ev["id"])
         if self._on_event:
             self._on_event(ev)

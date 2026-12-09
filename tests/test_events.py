@@ -1,5 +1,8 @@
-from homewatch.events import EventStore
+from pathlib import Path
+
 import pytest
+
+from homewatch.events import EventStore
 
 
 def test_round_trip_and_paging(tmp_path):
@@ -54,6 +57,27 @@ def test_add_unlinks_snapshot_when_database_insert_fails(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="db"):
         s.add("person", "rgb", jpeg=b"x")
     assert list(s.captures.iterdir()) == []
+
+
+def test_prune_file_error_does_not_fail_committed_add(tmp_path, monkeypatch, caplog):
+    s = EventStore(tmp_path)
+    old = s.add("person", "rgb", jpeg=b"old")
+    old_path = s.snapshot_path(old["id"])
+    real_unlink = Path.unlink
+
+    def fail_old_snapshot(path, *args, **kwargs):
+        if path == old_path:
+            raise PermissionError("snapshot busy")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_old_snapshot)
+    event = s.add("person", "rgb", jpeg=b"new", keep=1)
+
+    events = s.list()
+    assert events == [event]
+    assert s.snapshot_path(event["id"]).read_bytes() == b"new"
+    assert old_path.name in caplog.text
+    assert str(old_path.parent) not in caplog.text
 
 
 def test_startup_sweeps_orphan_snapshots(tmp_path):

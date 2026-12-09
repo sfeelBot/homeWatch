@@ -4,6 +4,7 @@ import threading
 import time
 
 import numpy as np
+import pytest
 
 from homewatch import monitor as mon
 from homewatch.config import Config
@@ -83,6 +84,26 @@ def test_cooldown_then_allows_again(tmp_path):
     assert len(got) == 1
     m.step(); clock.t = 61; m.step()
     assert len(got) == 2
+
+
+def test_storage_failure_retries_active_detection_on_next_frame(tmp_path, monkeypatch):
+    m, store, _, got = make(tmp_path, [True, True])
+    real_add = store.add
+    attempts = []
+
+    def fail_once(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("temporary storage failure")
+        return real_add(*args, **kwargs)
+
+    monkeypatch.setattr(store, "add", fail_once)
+    with pytest.raises(RuntimeError, match="temporary storage failure"):
+        m.step()
+    m.step()
+
+    assert len(attempts) == 2
+    assert len(got) == 1
 
 
 def test_disarmed_no_event_and_arm_toggle(tmp_path):
@@ -261,6 +282,32 @@ def test_close_closes_source_before_join_to_unblock_read(tmp_path):
     assert source.reading.wait(1)
     m.close()
     assert source.closed and not m._thread.is_alive()
+
+
+def test_close_discards_frame_returned_by_in_flight_read(tmp_path):
+    class BlockingSource:
+        def __init__(self):
+            self.reading = threading.Event()
+            self.released = threading.Event()
+
+        def read(self):
+            self.reading.set()
+            self.released.wait(2)
+            return DEPTH, BGR
+
+        def close(self):
+            self.released.set()
+
+    source = BlockingSource()
+    store, got = EventStore(tmp_path), []
+    m = Monitor(Config(), store, source=source,
+                depth_det=Det([True], DepthResult), on_event=got.append)
+    m.start()
+    assert source.reading.wait(1)
+    m.close()
+
+    assert got == []
+    assert store.list() == []
 
 
 def test_armed_property_is_safe_during_concurrent_access(tmp_path):

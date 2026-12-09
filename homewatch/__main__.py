@@ -79,7 +79,7 @@ def main(argv=None):
     cfg = load(data_dir / "config.json")
     token = ensure_token(data_dir)
     store, hub = EventStore(data_dir), Hub()
-    monitor = None
+    monitor = cam = mic = None
     try:
         voice, mic = open_audio(cfg.audio)
         cam = open_camera(cfg.camera)
@@ -101,6 +101,18 @@ def main(argv=None):
     finally:
         if monitor is not None:
             monitor.close()
+        else:
+            if cam is not None:
+                try:
+                    cam.close()
+                except Exception:
+                    log.exception("camera close failed")
+            if mic is not None:
+                try:
+                    mic.stop()
+                    mic.close()
+                except Exception:
+                    log.exception("mic close failed")
         store.close()
         log.info("stopped")
 

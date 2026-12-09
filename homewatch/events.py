@@ -1,11 +1,14 @@
 """SQLite event log + snapshot files. Snapshot names are generated, never client-supplied."""
 import json
+import logging
 import re
 import secrets
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 class EventStore:
@@ -33,12 +36,20 @@ class EventStore:
             (self.captures / name).write_bytes(jpeg)
         try:
             with self._lock:
-                eid = self._insert(ts, kind, source, detail or {}, name)
-                self._prune(keep)
+                with self._db:
+                    eid = self._insert(ts, kind, source, detail or {}, name)
+                    old_snapshots = self._prune(keep)
         except Exception:
             if name:
                 (self.captures / name).unlink(missing_ok=True)
             raise
+        for old_name in old_snapshots:
+            if old_name:
+                try:
+                    (self.captures / old_name).unlink(missing_ok=True)
+                except OSError as exc:
+                    log.warning("could not remove pruned snapshot %s (%s)",
+                                Path(old_name).name, type(exc).__name__)
         return {"id": eid, "ts": ts, "kind": kind, "source": source,
                 "detail": detail or {}, "has_snapshot": name is not None}
 
@@ -47,7 +58,6 @@ class EventStore:
             "INSERT INTO events (ts, kind, source, detail, snapshot) VALUES (?,?,?,?,?)",
             (ts, kind, source, json.dumps(detail), name),
         )
-        self._db.commit()
         return cur.lastrowid
 
     def _prune(self, keep):
@@ -55,11 +65,8 @@ class EventStore:
             "SELECT id, snapshot FROM events ORDER BY id DESC LIMIT -1 OFFSET ?", (keep,)
         ).fetchall()
         for r in old:
-            if r["snapshot"]:
-                (self.captures / r["snapshot"]).unlink(missing_ok=True)
             self._db.execute("DELETE FROM events WHERE id = ?", (r["id"],))
-        if old:
-            self._db.commit()
+        return [r["snapshot"] for r in old]
 
     def list(self, limit=50, before=None) -> list[dict]:
         """Newest first; `before` = id cursor for the next page."""
