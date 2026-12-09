@@ -1,0 +1,37 @@
+# Secrets and local config (never commit: this repo is public)
+.env
+*.env
+!.env.example
+data/
+captures/
+*.keystore
+*.jks
+local.properties
+
+# Media from the house
+*.jpg
+*.jpeg
+*.png
+!docs/**/*.png
+!android/app/src/main/res/**/*.png
+*.mp4
+*.wav
+*.bag
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Android / Gradle
+.gradle/
+build/
+.idea/
+*.iml
+
+# OS
+.DS_Store
+Thumbs.db
