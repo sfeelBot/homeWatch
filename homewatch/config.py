@@ -1,10 +1,13 @@
 """Config dataclasses, JSON load/save, validation. Defaults suit D435i 848x480."""
 import json
+import ipaddress
 import math
 import os
+import re
 import types
 from dataclasses import dataclass, field, fields, asdict, is_dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_PATH = Path("data/config.json")
 FULL = (0.0, 0.0, 1.0, 1.0)
@@ -45,7 +48,7 @@ class RgbConfig:
 
 @dataclass
 class AudioConfig:
-    enabled: bool = False  # no mic by default; monitor sets it from device presence
+    enabled: bool = True
     device: str | None = None
     aggressiveness: int = 2
     min_rms: float = 300.0
@@ -54,11 +57,35 @@ class AudioConfig:
 
 
 @dataclass
+class ServerConfig:
+    api_host: str = "127.0.0.1"
+    api_port: int = 8790
+    admin_port: int = 8791
+    live_fps: int = 5
+
+
+@dataclass
+class AlertsConfig:
+    armed: bool = True
+    cooldown_s: int = 60  # per kind (person / voice)
+    snapshot_keep: int = 200  # newest events (and their snapshots) kept
+
+
+@dataclass
+class NtfyConfig:
+    url: str = "https://ntfy.sh"
+    topic: str = ""  # secret, empty = push off
+
+
+@dataclass
 class Config:
     camera: CameraConfig = field(default_factory=CameraConfig)
     depth: DepthConfig = field(default_factory=DepthConfig)
     rgb: RgbConfig = field(default_factory=RgbConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
+    alerts: AlertsConfig = field(default_factory=AlertsConfig)
+    ntfy: NtfyConfig = field(default_factory=NtfyConfig)
 
     def validate(self) -> None:
         _check_types(self)
@@ -83,6 +110,16 @@ class Config:
         _check(0 <= a.min_rms <= 32768, "audio.min_rms")
         _check(1 <= a.window_frames <= 1000, "audio.window_frames")
         _check(0 < a.ratio <= 1, "audio.ratio")
+        sv, al, nt = self.server, self.alerts, self.ntfy
+        _check(_api_host_ok(sv.api_host), "server.api_host")
+        _check(1024 <= sv.api_port <= 65535 and 1024 <= sv.admin_port <= 65535, "server.port")
+        _check(sv.api_port != sv.admin_port, "server.ports must differ")
+        _check(1 <= sv.live_fps <= 30, "server.live_fps")
+        _check(0 <= al.cooldown_s <= 86400, "alerts.cooldown_s")
+        _check(1 <= al.snapshot_keep <= 100000, "alerts.snapshot_keep")
+        _check(_ntfy_url_ok(nt.url), "ntfy.url")
+        _check(not nt.topic or re.fullmatch(r"[A-Za-z0-9_-]{16,64}", nt.topic) is not None,
+               "ntfy.topic")
 
     def save(self, path=DEFAULT_PATH) -> None:
         """Atomic write: temp file in same dir, fsync, os.replace."""
@@ -111,6 +148,25 @@ def _roi_ok(roi) -> bool:
         return False
     x0, y0, x1, y1 = roi
     return 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= 1
+
+
+def _api_host_ok(host: str) -> bool:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return address == ipaddress.ip_address("127.0.0.1") or address in ipaddress.ip_network(
+        "100.64.0.0/10")
+
+
+def _ntfy_url_ok(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme == "https":
+            return bool(parsed.hostname)
+        return parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1")
+    except ValueError:
+        return False
 
 
 def _check_types(obj, path="") -> None:

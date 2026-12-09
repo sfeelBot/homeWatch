@@ -40,7 +40,7 @@ Know right away, from anywhere, when someone is in the house while nobody should
 |---|---|---|---|
 | M1 | Repo, PRD, process | done | `.claude/plans/m1-repo.plan.md` |
 | M2 | Detection core (depth + 2D + optional audio), tested on synthetic frames | done | `.claude/plans/m2-detection.plan.md` |
-| M3 | Event store, phone API (REST + WebSocket + MJPEG), ntfy push | in-progress | `.claude/plans/m3-server.plan.md` |
+| M3 | Event store, phone API (REST + WebSocket + MJPEG), ntfy push | done | `.claude/plans/m3-server.plan.md` |
 | M4 | Localhost settings UI (design skills: impeccable / taste) | pending | |
 | M5 | Android app (Compose) | pending | |
 | M6 | Hardware integration (D435i + mic), Tailscale, autostart, hardening | pending | |

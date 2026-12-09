@@ -1,4 +1,5 @@
 import json
+import dataclasses
 
 import pytest
 
@@ -99,3 +100,52 @@ def test_int_accepted_for_float_field(tmp_path):
     p = tmp_path / "c.json"
     p.write_text('{"audio": {"ratio": 1}}')
     assert load(p).audio.ratio == 1
+
+
+def test_server_alert_ntfy_defaults_and_bad_values():
+    c = Config()
+    c.validate()
+    assert (c.server.api_host, c.server.api_port, c.server.admin_port, c.server.live_fps) == (
+        "127.0.0.1", 8790, 8791, 5)
+    assert c.alerts.armed is True and c.ntfy.topic == ""
+    for mut in (
+        lambda c: setattr(c.server, "admin_port", c.server.api_port),
+        lambda c: setattr(c.server, "live_fps", 0),
+        lambda c: setattr(c.server, "api_port", 80),
+        lambda c: setattr(c.alerts, "snapshot_keep", 0),
+        lambda c: setattr(c.alerts, "armed", 1),
+        lambda c: setattr(c.ntfy, "url", "file:///x"),
+        lambda c: setattr(c.ntfy, "url", "http://ntfy.sh"),
+        lambda c: setattr(c.ntfy, "topic", "a/b"),
+        lambda c: setattr(c.ntfy, "topic", "too-short"),
+    ):
+        c = Config()
+        mut(c)
+        with pytest.raises(ValueError):
+            c.validate()
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "100.64.0.1", "100.127.255.254"])
+def test_api_host_accepts_loopback_and_tailscale(host):
+    c = Config()
+    c.server.api_host = host
+    c.validate()
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "localhost", "192.168.1.2", "100.128.0.1"])
+def test_api_host_rejects_non_tailscale_addresses(host):
+    c = Config()
+    c.server.api_host = host
+    with pytest.raises(ValueError):
+        c.validate()
+
+
+@pytest.mark.parametrize("url", ["http://localhost:8080", "http://127.0.0.1:8080"])
+def test_ntfy_allows_local_http(url):
+    c = Config()
+    c.ntfy.url = url
+    c.validate()
+
+
+def test_audio_is_enabled_by_default():
+    assert Config().audio.enabled is True

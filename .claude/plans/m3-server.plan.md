@@ -66,5 +66,54 @@ E:\homeWatch\.venv\Scripts\python -m homewatch
 - [ ] Runs with no camera/mic, clean shutdown
 - [ ] security-reviewer + codex: no CRITICAL/HIGH open
 
+## Fix round 1 (from security-reviewer + Codex review)
+Implementer: Codex. Final check: leader.
+
+HIGH
+1. `server.api_host` config, default `127.0.0.1`. Owner sets it to the PC's Tailscale 100.x address. Never `0.0.0.0` by default. README: never port-forward; how to find the Tailscale IP.
+2. `monitor.close()`: stop flag, close source so a blocked `read()` returns, join, verify thread stopped (log if not). No use of a closed source from the loop.
+
+MEDIUM
+3. Default ports `api_port` 8790, `admin_port` 8791 (8765/8766 collide with another app here).
+4. Admin boundary: Host and Origin pinned to `localhost:{admin_port}` / `127.0.0.1:{admin_port}`; unsafe methods (POST/PUT/PATCH/DELETE) require an Origin that matches; reject `Sec-Fetch-Site` other than `same-origin`/`none` when present.
+5. MJPEG: max 3 concurrent streams (429 beyond); encode one shared JPEG per new frame. WS: max 8 subscribers; receive loop so dead clients are dropped; accept token via `Authorization: Bearer` header too (query param kept).
+6. ntfy: topic empty (off) or >= 16 chars `[A-Za-z0-9_-]`; URL must be https unless host is localhost.
+7. `open_audio()` honors `audio.enabled` (default stays True; off => no mic opened).
+8. `snapshot_path()`: name must match `^[0-9a-f]{32}\.jpg$` and resolve under `captures/`.
+9. `__main__`: all resources (store, monitor, servers) under one cleanup scope; any startup exception closes them. `Hub` clears its loop on lifespan shutdown; publish after shutdown is a no-op.
+
+LOW
+10. `armed` guarded by a lock. Query/Path bounds on `before`/`event_id`/`limit`. `Cache-Control: no-store` on snapshot + MJPEG. `server_header=False`. Failed auth logged (client IP only), never the header. Token file shorter than 32 chars => abort with clear error. Snapshot written, then DB insert fails => unlink file; startup sweeps orphan JPEGs. Real worker-thread publish test + closed-loop publish test.
+
+Validation: `E:\homeWatch\.venv\Scripts\python -m pytest -q --cov=homewatch` passes; new behavior has tests.
+
 ## Drift
-_(filled after implementation)_
+Reviewed by ECC `security-reviewer` + `codex exec -s read-only` (round 1). Fix round 1 implemented by Codex (partial, quota ran out) and an ECC `tdd-guide` subagent; final check by the leader: `187 passed`, coverage 97% (every module >= 90%).
+
+**Verdict: on track, proceed to M4.**
+
+### Matched
+Config sections + validation, SQLite event store with generated snapshot names, monitor loop (rising edge + cooldown + armed), ntfy notifier, REST / WS / MJPEG endpoints, bearer token (`compare_digest`), localhost-only admin boundary, no CORS, token and topic never logged.
+
+### Changed (accepted)
+| Change | Why |
+|---|---|
+| Default ports 8790 / 8791 | 8765 / 8766 already used by another program on this PC |
+| `server.api_host` default `127.0.0.1`, validated to loopback or Tailscale `100.64.0.0/10` | Review HIGH: `0.0.0.0` plain HTTP exposed token and live view to the LAN |
+| `monitor.close()` closes source before join, logs if thread survives | Review HIGH: closed a source still in `read()` |
+| Admin Host/Origin pinned to admin port, unsafe methods need matching Origin, `Sec-Fetch-Site` checked | Review MEDIUM (CSRF from other localhost apps) |
+| MJPEG cap 3, WS cap 8 + receive loop, Bearer header accepted on WS | Review MEDIUM (DoS, token in URL) |
+| ntfy topic 16-64 chars, https unless localhost | Review MEDIUM |
+| `audio.enabled` honored; snapshot name regex + path check; single cleanup scope in `__main__`; Hub loop cleared on shutdown | Review MEDIUM |
+| `armed` lock, Query/Path bounds, `no-store`, `server_header=False`, auth-failure log (IP only), short-token abort, orphan snapshot sweep | Review LOW |
+| JPEG now encoded lazily in `Monitor.live_jpeg()` and cached per frame (subagent had encoded every frame) | Leader check: wasted CPU when nobody watches |
+| `--data-dir` also locates `config.json`; `armed` not persisted; `camera` status is `null`/`"starting"`/`"depth"`/`"rgb"` | Implementation detail |
+
+### Deferred
+| Item | Where |
+|---|---|
+| Real `python -m homewatch` run on the default ports and Ctrl+C | M6 (smoke test ran on temp ports with CTRL_BREAK; SIGINT unit-tested) |
+| Token file ACL on Windows (`0600` has no effect), token printed to console | M6 hardening (icacls) |
+| Plaintext HTTP even over Tailscale (WireGuard already encrypts the tunnel) | Accepted; revisit if LAN access is ever wanted |
+| `pip-audit` of dependency pins | M6 before release |
+| Codex read-only re-review of fix round | When Codex quota returns |
