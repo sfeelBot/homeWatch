@@ -2,6 +2,7 @@ package dev.homewatch.network
 
 import java.io.Closeable
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -20,6 +21,7 @@ class ApiClient(
     private val http = httpClient.newBuilder()
         .followRedirects(false)
         .followSslRedirects(false)
+        .pingInterval(30, TimeUnit.SECONDS)
         .build()
     private val liveHttp = http.newBuilder()
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -63,6 +65,9 @@ class ApiClient(
 
     fun openWebSocket(listener: WebSocketListener): WebSocket =
         http.newWebSocket(request("/api/ws").get().build(), listener)
+
+    internal val webSocketPingIntervalMillis: Long
+        get() = http.pingIntervalMillis.toLong()
 
     private fun <T> getJson(path: String, parse: (JSONObject) -> T): T =
         executeBody(request(path).get().build()) { parse(JSONObject(it)) }
@@ -117,7 +122,11 @@ class LiveStream internal constructor(
     private val response: Response,
     private val parser: MjpegParser,
 ) : Closeable {
+    private val closed = AtomicBoolean()
+
     fun nextFrame(): ByteArray? = parser.nextFrame(requireNotNull(response.body).source())
 
-    override fun close() = response.close()
+    override fun close() {
+        if (closed.compareAndSet(false, true)) NetworkCloser.execute(response::close)
+    }
 }

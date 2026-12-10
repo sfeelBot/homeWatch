@@ -5,16 +5,53 @@ real-time alerts to a personal Android app.
 
 Status: early development. See `.claude/prds/homewatch.prd.md`.
 
-## Layout (planned)
-- `homewatch/` – Python monitor + server
-- `android/` – Kotlin/Compose app
-- `.claude/` – PRD and per-milestone plans with drift reports
+## Layout
+
+- `homewatch/` — Python monitor and server
+- `android/` — Kotlin/Compose app
+- `tools/fake_server.py` — local synthetic server for Android development
+- `.claude/` — PRD and per-milestone plans with drift reports
+
+## Android app
+
+Build the debug APK with JDK 17 and install it on a connected phone or emulator:
+
+```powershell
+$env:JAVA_HOME='E:\gradle-home\jdks\eclipse_adoptium-17-amd64-windows.2'
+android\gradlew.bat -p android assembleDebug
+adb install -r android\app\build\outputs\apk\debug\app-debug.apk
+```
+
+On the PC admin page, copy the phone API URL and access token. In the app, enter the
+Tailscale URL (`http://100.x.y.z:8790`) and token. Debug builds also accept
+`http://10.0.2.2:8790` for the Android emulator. The app rejects other hosts and sends
+the token only in the `Authorization` header.
+
+The **실시간 알림** switch starts a foreground WebSocket service. Android 13 and later
+must grant notification permission. This service runs after the app task is swiped away,
+but does not start on boot. For push while this app or its service is not running, install
+the official ntfy Android app and subscribe to the private topic configured on the PC.
+
+For a local emulator demo, choose a temporary token and start the synthetic server:
+
+```powershell
+$env:HOMEWATCH_TOKEN='<temporary-test-token>'
+.venv\Scripts\python tools\fake_server.py
+```
+
+Pair the emulator with `http://10.0.2.2:8790` and the same temporary token. The tool binds
+only to `127.0.0.1`, stores generated events in a temporary directory, and removes them on
+exit.
 
 ## Privacy
+
 Config, captures and secrets live in `data/` and `.env`, both gitignored. Never commit them.
 
 ## Network safety
-- The API binds to `127.0.0.1` by default. For phone access set `server.api_host` in `data/config.json` to the PC's Tailscale IP (a `100.x.y.z` address; find it with `tailscale ip -4`).
+
+- The API binds to `127.0.0.1` by default. For phone access set `server.api_host` in
+  `data/config.json` to the PC's Tailscale IP (find it with `tailscale ip -4`).
 - Never port-forward the API or admin ports on your router.
 - The access token is in `data/token` (gitignored). Treat it like a password.
-- The admin page assumes a single-user PC. Any process that can run locally as any user on this PC can read the admin CSRF token from `GET /` on the admin port and then use the admin routes. Websites in the browser are blocked (Host, Origin, Sec-Fetch and token checks); other local programs are not.
+- The admin page assumes a single-user PC. Any local process can read the admin CSRF token
+  from the admin page; websites are blocked by Host, Origin, Fetch Metadata, and token checks.

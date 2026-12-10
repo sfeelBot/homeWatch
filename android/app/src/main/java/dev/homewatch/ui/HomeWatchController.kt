@@ -95,8 +95,10 @@ class HomeWatchController(
     private val credentialsStore: CredentialsStore,
     private val apiFactory: (ServerUrl, () -> String) -> HomeWatchApi,
     private val worker: Executor,
+    private val liveWorker: Executor = worker,
     private val ui: Executor,
     private val allowEmulator: Boolean,
+    private val onCredentialsReplaced: () -> Unit = {},
     private val imageDecoder: (ByteArray) -> Bitmap? = { bytes ->
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     },
@@ -139,6 +141,7 @@ class HomeWatchController(
                 val status = candidateApi.status()
                 credentialsStore.save(candidate)
                 ui.execute {
+                    onCredentialsReplaced()
                     api = candidateApi
                     state = HomeWatchState(screen = AppScreen.HOME, status = status)
                     if (visible) startLive()
@@ -293,7 +296,7 @@ class HomeWatchController(
         if (!visible || state.screen != AppScreen.HOME || state.liveLoading || liveStream != null) return
         val generation = ++liveGeneration
         state = state.copy(liveLoading = true, message = null)
-        worker.execute {
+        liveWorker.execute {
             var stream: LiveFrames? = null
             try {
                 stream = currentApi.openLive()

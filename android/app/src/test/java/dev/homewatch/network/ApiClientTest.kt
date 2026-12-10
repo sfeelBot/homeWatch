@@ -1,13 +1,22 @@
 package dev.homewatch.network
 
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import okhttp3.Interceptor
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.ForwardingSource
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -74,6 +83,47 @@ class ApiClientTest {
         val error = assertThrows(ApiException::class.java) { api.status() }
         assertEquals(401, error.statusCode)
         assertFalse(error.message.orEmpty().contains("sensitive server detail"))
+    }
+
+    @Test
+    fun webSocketUsesAPingIntervalToDetectDeadConnections() {
+        val api = ApiClient(
+            ServerUrl.parse("http://127.0.0.1"),
+            token = { "token" },
+        )
+
+        assertEquals(30_000L, api.webSocketPingIntervalMillis)
+    }
+
+    @Test
+    fun liveStreamCloseNeverClosesTheNetworkResponseOnItsCaller() {
+        val caller = Thread.currentThread()
+        val closedOn = AtomicReference<Thread>()
+        val closed = CountDownLatch(1)
+        val source = object : ForwardingSource(Buffer()) {
+            override fun close() {
+                closedOn.set(Thread.currentThread())
+                closed.countDown()
+                super.close()
+            }
+        }.buffer()
+        val body = object : ResponseBody() {
+            override fun contentType(): MediaType? = null
+            override fun contentLength(): Long = -1
+            override fun source(): BufferedSource = source
+        }
+        val response = Response.Builder()
+            .request(Request.Builder().url("http://127.0.0.1:8790/api/live.mjpg").build())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("test")
+            .body(body)
+            .build()
+
+        LiveStream(response, MjpegParser("frame")).close()
+
+        assertTrue(closed.await(2, TimeUnit.SECONDS))
+        assertFalse(caller === closedOn.get())
     }
 }
 

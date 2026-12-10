@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -101,7 +102,12 @@ private val DarkColors = darkColorScheme(
 )
 
 @Composable
-fun HomeWatchApp(controller: HomeWatchController) {
+fun HomeWatchApp(
+    controller: HomeWatchController,
+    alertsEnabled: Boolean,
+    notificationPermissionMissing: Boolean,
+    onAlertsEnabledChange: (Boolean) -> Unit,
+) {
     val state = controller.state
     HomeWatchTheme {
         BackHandler(enabled = state.screen == AppScreen.EVENT_DETAIL) { controller.backFromDetail() }
@@ -109,7 +115,10 @@ fun HomeWatchApp(controller: HomeWatchController) {
             AppScreen.PAIRING -> PairingScreen(state.pairingBusy, state.message, controller::pair)
             AppScreen.HOME -> HomeScreen(
                 state,
+                alertsEnabled,
+                notificationPermissionMissing,
                 controller::setArmed,
+                onAlertsEnabledChange,
                 controller::refreshStatus,
                 controller::retryLive,
                 controller::showHome,
@@ -153,6 +162,7 @@ private fun PairingScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 48.dp),
             verticalArrangement = Arrangement.Center,
@@ -213,7 +223,10 @@ private fun PairingScreen(
 @Composable
 private fun HomeScreen(
     state: HomeWatchState,
+    alertsEnabled: Boolean,
+    notificationPermissionMissing: Boolean,
     onArmedChange: (Boolean) -> Unit,
+    onAlertsEnabledChange: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onRetryLive: () -> Unit,
     onHome: () -> Unit,
@@ -234,7 +247,16 @@ private fun HomeScreen(
     ) { padding ->
         LazyColumn(modifier = Modifier.fillMaxSize(), contentPadding = padding) {
             if (state.statusLoading) item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-            item { StatusSection(state.status, state.armBusy, onArmedChange) }
+            item {
+                StatusSection(
+                    state.status,
+                    state.armBusy,
+                    alertsEnabled,
+                    notificationPermissionMissing,
+                    onArmedChange,
+                    onAlertsEnabledChange,
+                )
+            }
             item {
                 Text(
                     stringResource(R.string.live_view),
@@ -255,7 +277,10 @@ private fun HomeScreen(
 private fun StatusSection(
     status: Status?,
     armBusy: Boolean,
+    alertsEnabled: Boolean,
+    notificationPermissionMissing: Boolean,
     onArmedChange: (Boolean) -> Unit,
+    onAlertsEnabledChange: (Boolean) -> Unit,
 ) {
     Text(
         stringResource(R.string.system_status),
@@ -272,6 +297,25 @@ private fun StatusSection(
                 checked = status?.armed == true,
                 onCheckedChange = onArmedChange,
                 enabled = status != null && !armBusy,
+            )
+        },
+    )
+    HorizontalDivider()
+    ListItem(
+        headlineContent = { Text(stringResource(R.string.realtime_alerts)) },
+        supportingContent = {
+            Text(
+                stringResource(
+                    if (notificationPermissionMissing) R.string.notification_permission_required
+                    else if (alertsEnabled) R.string.realtime_alerts_on
+                    else R.string.realtime_alerts_off,
+                ),
+            )
+        },
+        trailingContent = {
+            Switch(
+                checked = alertsEnabled,
+                onCheckedChange = onAlertsEnabledChange,
             )
         },
     )

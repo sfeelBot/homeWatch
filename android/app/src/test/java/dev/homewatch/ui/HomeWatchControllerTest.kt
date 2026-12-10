@@ -205,6 +205,47 @@ class HomeWatchControllerTest {
         }
     }
 
+    @Test
+    fun liveStreamWorkIsIsolatedFromOrdinaryRequests() {
+        val requestWorker = QueuedExecutor()
+        val liveWorker = QueuedExecutor()
+        val credentials = FakeCredentialsStore(
+            SavedConnection(ServerUrl.parse("http://127.0.0.1"), "token"),
+        )
+        val controller = HomeWatchController(
+            credentialsStore = credentials,
+            apiFactory = { _, _ -> FakeHomeWatchApi() },
+            worker = requestWorker,
+            liveWorker = liveWorker,
+            ui = DirectExecutor,
+            allowEmulator = false,
+        )
+
+        controller.onStart()
+
+        assertEquals(1, requestWorker.tasks.size)
+        assertEquals(1, liveWorker.tasks.size)
+    }
+
+    @Test
+    fun replacingCredentialsInvalidatesTheExistingAlertService() {
+        val worker = QueuedExecutor()
+        var replacements = 0
+        val controller = HomeWatchController(
+            credentialsStore = FakeCredentialsStore(),
+            apiFactory = { _, _ -> FakeHomeWatchApi() },
+            worker = worker,
+            ui = DirectExecutor,
+            allowEmulator = false,
+            onCredentialsReplaced = { replacements += 1 },
+        )
+
+        controller.pair("http://127.0.0.1", "new-token")
+        worker.runNext()
+
+        assertEquals(1, replacements)
+    }
+
     private fun controller(
         credentials: FakeCredentialsStore,
         api: FakeHomeWatchApi,

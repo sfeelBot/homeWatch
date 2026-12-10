@@ -54,4 +54,13 @@
     <string name="error_too_many_streams">실시간 영상을 보는 기기가 너무 많습니다. 다른 화면을 닫고 다시 시도하세요.</string>
     <string name="error_invalid_response">PC에서 올바르지 않은 응답을 받았습니다. PC 앱을 다시 시작해 보세요.</string>
     <string name="error_request_failed">요청을 완료하지 못했습니다. 잠시 후 다시 시도하세요.</string>
+    <string name="realtime_alerts">실시간 알림</string>
+    <string name="realtime_alerts_on">앱을 닫아도 이 기기에서 이벤트를 알립니다.</string>
+    <string name="realtime_alerts_off">스위치를 켜면 실시간 알림을 받습니다.</string>
+    <string name="notification_permission_required">알림 권한을 허용해야 이벤트를 알릴 수 있습니다.</string>
+    <string name="alert_service_channel">실시간 연결</string>
+    <string name="event_alert_channel">보안 이벤트</string>
+    <string name="alert_service_title">homeWatch 실시간 알림</string>
+    <string name="alert_service_connecting">PC의 이벤트를 기다리는 중입니다.</string>
+    <string name="tap_to_view_event">눌러서 이벤트를 확인하세요.</string>
 </resources>
