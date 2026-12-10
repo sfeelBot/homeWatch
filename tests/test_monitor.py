@@ -1,10 +1,7 @@
 import logging
 import threading
-import threading
-import time
 
 import numpy as np
-import pytest
 
 from homewatch import monitor as mon
 from homewatch.config import Config
@@ -86,24 +83,34 @@ def test_cooldown_then_allows_again(tmp_path):
     assert len(got) == 2
 
 
-def test_storage_failure_retries_active_detection_on_next_frame(tmp_path, monkeypatch):
-    m, store, _, got = make(tmp_path, [True, True])
+def test_storage_failure_rate_limits_retries_and_still_delivers(tmp_path, monkeypatch, caplog):
+    clock = Clock()
+    m, store, notifier, got = make(tmp_path, [True] * 6, clock=clock)
     real_add = store.add
     attempts = []
 
-    def fail_once(*args, **kwargs):
+    def fail_twice(*args, **kwargs):
         attempts.append(1)
-        if len(attempts) == 1:
+        if len(attempts) <= 2:
             raise RuntimeError("temporary storage failure")
         return real_add(*args, **kwargs)
 
-    monkeypatch.setattr(store, "add", fail_once)
-    with pytest.raises(RuntimeError, match="temporary storage failure"):
-        m.step()
+    monkeypatch.setattr(store, "add", fail_twice)
     m.step()
+    clock.t = 1
+    m.step()
+    assert len(attempts) == 1 and got == [] and notifier.calls == []
+    clock.t = 5
+    m.step()
+    clock.t = 6
+    m.step()
+    assert len(attempts) == 2 and got == []
+    clock.t = 10
+    run(m, 2)
 
-    assert len(attempts) == 2
-    assert len(got) == 1
+    assert len(attempts) == 3
+    assert len(got) == len(notifier.calls) == 1
+    assert caplog.text.count("event storage failed") == 2
 
 
 def test_disarmed_no_event_and_arm_toggle(tmp_path):

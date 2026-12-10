@@ -11,7 +11,11 @@ internal object NetworkCloser {
 
     fun execute(close: () -> Unit) {
         executor.execute {
-            close()
+            try {
+                close()
+            } catch (_: Exception) {
+                // Cleanup runs on a background thread and is best effort.
+            }
         }
     }
 }

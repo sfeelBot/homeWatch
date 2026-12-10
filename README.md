@@ -47,10 +47,29 @@ exit.
 
 Config, captures and secrets live in `data/` and `.env`, both gitignored. Never commit them.
 
+## Windows autostart
+
+Run these commands from the repo after creating the project `.venv`.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\autostart.ps1 -Install
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\tools\autostart.ps1 -Status
+```
+
+The task starts homeWatch at your next Windows sign-in using your account. Installation
+restricts `data/` and its contents to your account and SYSTEM. The background process
+writes rotating logs to `data/homewatch.log`. Open the local settings page at
+`http://127.0.0.1:8791` for the first-run pairing token. Use `-Uninstall` to remove
+the registration and keep your data.
+
+For a manual launch with logging, run `.venv\Scripts\python.exe -m homewatch --data-dir data --log-file data\homewatch.log`.
+
 ## Network safety
 
 - The API binds to `127.0.0.1` by default. For phone access set `server.api_host` in
-  `data/config.json` to the PC's Tailscale IP (find it with `tailscale ip -4`).
+  `data/config.json` to the PC's Tailscale IP (find it with `tailscale ip -4`), then
+  restart homeWatch. If Tailscale comes up late at sign-in, homeWatch keeps monitoring
+  and serving the local settings page while it retries the phone API bind.
 - Never port-forward the API or admin ports on your router.
 - The access token is in `data/token` (gitignored). Treat it like a password.
 - The admin page assumes a single-user PC. Any local process can read the admin CSRF token

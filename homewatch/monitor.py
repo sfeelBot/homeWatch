@@ -13,6 +13,7 @@ from .notify import Notifier
 from .sources import open_mic
 
 log = logging.getLogger(__name__)
+STORE_RETRY_SECONDS = 5
 
 
 def open_audio(cfg):
@@ -55,10 +56,11 @@ class Monitor:
         self._jpeg_src = None  # frame the cached JPEG was encoded from
         self._kind = None  # "depth" | "rgb" once a frame arrived
         self._prev, self._last = {}, {}
+        self._store_retry_at = float("-inf")
         self._frames, self._fps, self._fps_t = 0, 0.0, clock()
         self._stop = threading.Event()
         self._relearn = threading.Event()
-        self.api = "up"  # "down" if the phone API failed to bind (set by __main__)
+        self.api = "up"  # The CLI reports actual listener state.
         self._thread = None
 
     def status(self) -> dict:
@@ -144,12 +146,18 @@ class Monitor:
         now = self._clock()
         if now - self._last.get(kind, float("-inf")) < self.cfg.alerts.cooldown_s:
             return
+        if now < self._store_retry_at:
+            self._prev[kind] = False
+            return
         jpeg = self.live_jpeg()
         try:
             ev = self.store.add(kind, source, detail, jpeg, keep=self.cfg.alerts.snapshot_keep)
-        except Exception:
+        except Exception as e:  # noqa: BLE001 - any failed write must leave the detection retryable.
             self._prev[kind] = False
-            raise
+            self._store_retry_at = self._clock() + STORE_RETRY_SECONDS
+            log.warning("event storage failed (%s); retrying detections in %s seconds",
+                        type(e).__name__, STORE_RETRY_SECONDS)
+            return
         self._last[kind] = now
         log.info("event %s id=%s", kind, ev["id"])
         if self._on_event:

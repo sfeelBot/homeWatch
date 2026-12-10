@@ -33,3 +33,14 @@ def test_empty_topic_is_off(monkeypatch):
         raise AssertionError("must not post")
     monkeypatch.setattr(notify.urllib.request, "urlopen", boom)
     Notifier("http://h", "").notify("t", "m")
+
+
+def test_invalid_request_is_handled_without_exposing_topic(monkeypatch, caplog):
+    topic = "fixture-topic-invalid"
+
+    def reject(url, **kwargs):
+        raise ValueError(url)
+
+    monkeypatch.setattr("urllib.request.Request", reject)
+    assert Notifier("https://example.invalid", topic)._post("fixture", "fixture") is False
+    assert "ValueError" in caplog.text and topic not in caplog.text

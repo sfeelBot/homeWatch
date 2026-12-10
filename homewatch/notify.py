@@ -16,11 +16,11 @@ class Notifier:
             threading.Thread(target=self._post, args=(title, message), daemon=True).start()
 
     def _post(self, title, message) -> bool:
-        req = urllib.request.Request(
-            f"{self._url}/{self._topic}", data=message.encode(), method="POST",
-            headers={"Title": title},
-        )
         try:
+            req = urllib.request.Request(
+                f"{self._url}/{self._topic}", data=message.encode(), method="POST",
+                headers={"Title": title},
+            )
             with urllib.request.urlopen(req, timeout=self._timeout):
                 return True
         except Exception as e:  # str(e) may contain the URL
