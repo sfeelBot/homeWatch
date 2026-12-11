@@ -40,3 +40,8 @@ Thumbs.db
 
 # pytest temp dirs
 pytest-of-*/
+
+# local-only notes
+.claude/
+AGENTS.md
+CLAUDE.md

@@ -3,18 +3,17 @@
 Personal home-security monitor: Intel RealSense D435i + microphone on a Windows PC,
 real-time alerts to a personal Android app.
 
-Status: early development. See `.claude/prds/homewatch.prd.md`.
+Status: early development. Not yet tested on a real phone or with the D435i.
 
 ## Layout
 
 - `homewatch/` — Python monitor and server
 - `android/` — Kotlin/Compose app
 - `tools/fake_server.py` — local synthetic server for Android development
-- `.claude/` — PRD and per-milestone plans with drift reports
 
 ## Android app
 
-Build the debug APK with JDK 17 and install it on a connected phone or emulator:
+Install the signed APK from the GitHub releases page, or build the debug APK with JDK 17 and install it on a connected phone or emulator:
 
 ```powershell
 $env:JAVA_HOME='E:\gradle-home\jdks\eclipse_adoptium-17-amd64-windows.2'
