@@ -155,15 +155,19 @@ def test_audio_is_serviced_while_camera_read_blocks(tmp_path):
         m.close()
 
 
-def test_slow_detector_gets_latest_frame_instead_of_backlog(tmp_path):
-    started, unblock, drained, detected = (threading.Event() for _ in range(4))
+@pytest.mark.parametrize("last, retained, with_audio", [
+    (3, [1, 2, 3], False),
+    (6, [3, 4, 5, 6], True),
+])
+def test_slow_detector_drains_retained_frames_in_order(tmp_path, last, retained, with_audio):
+    started, unblock, captured, idle = (threading.Event() for _ in range(4))
     incoming = Queue()
-    seen, clock = [], Clock()
+    seen, audio, events, clock = [], [], [], Clock()
 
     class Source:
         def read(self):
-            if clock.t == 3:
-                drained.set()
+            if clock.t == last:
+                captured.set()
             i = incoming.get(timeout=3)
             if i is None:
                 return None
@@ -179,24 +183,82 @@ def test_slow_detector_gets_latest_frame_instead_of_backlog(tmp_path):
             if len(seen) == 1:
                 started.set()
                 unblock.wait(3)
-            else:
-                detected.set()
-            return RgbResult()
+            return RgbResult(person=seen[-1] == retained[0])
 
-    m = Monitor(Config(), EventStore(tmp_path), Source(), rgb_det=Detector(), clock=clock)
+    def feed(_):
+        if seen:
+            audio.append(seen[-1])
+        return False
+
+    cfg = Config()
+    cfg.camera.detection_fps = 2
+    store = EventStore(tmp_path)
+    m = Monitor(cfg, store, Source(), rgb_det=Detector(), clock=clock, on_event=events.append,
+                voice=SimpleNamespace(feed=feed) if with_audio else None,
+                mic=Mic() if with_audio else None)
+    waits = []
+    wake_wait = m._wake.wait
+
+    def wait(timeout):
+        if started.is_set():
+            waits.append(len(m._pending))
+            idle.set()
+        return wake_wait(timeout)
+
+    m._wake.wait = wait
     incoming.put(0)
     m.start()
     try:
         assert started.wait(1)
-        for i in (1, 2, 3):
+        for i in range(1, last + 1):
             incoming.put(i)
-        assert drained.wait(1)
+        assert captured.wait(1)
         unblock.set()
-        assert detected.wait(1)
-        assert seen == [0, 3]
+        assert idle.wait(1)
     finally:
         unblock.set()
         m.close()
+    assert seen == [0, *retained]
+    assert all(queued == 0 for queued in waits)
+    if with_audio:
+        assert audio[:len(seen)] == seen
+    snapshot = store.snapshot_path(events[0]["id"]).read_bytes()
+    assert snapshot == to_jpeg(None, np.full_like(BGR, retained[0]))
+
+
+def test_close_with_full_queue_skips_backlog(tmp_path):
+    started, release = threading.Event(), threading.Event()
+    seen = []
+
+    def on_frame(_depth, frame):
+        seen.append(frame)
+        started.set()
+        release.wait(3)
+
+    m = Monitor(Config(), EventStore(tmp_path))
+    m._on_frame = on_frame
+    m._pending.append((None, 0))
+    m.start()
+    closer = None
+    try:
+        assert started.wait(1)
+        for i in range(1, 2 * m.cfg.camera.detection_fps + 1):
+            m._pending.append((None, i))
+        assert len(m._pending) == 2 * m.cfg.camera.detection_fps
+        closer = threading.Thread(target=m.close)
+        closer.start()
+        assert m._stop.wait(1)
+        release.set()
+        closer.join(1)
+        assert not closer.is_alive()
+        assert seen == [0]
+        assert not m._pending
+    finally:
+        release.set()
+        if closer is None:
+            m.close()
+        else:
+            closer.join()
 
 
 def test_detector_timing_preserves_30fps_config_at_lower_rate(tmp_path):

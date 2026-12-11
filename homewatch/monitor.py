@@ -76,16 +76,15 @@ class Monitor:
         self._notifier, self._on_event, self._clock = notifier, on_event, clock
         self._armed_lock = threading.Lock()
         self._armed = cfg.alerts.armed
-        self._latest = None  # (depth, bgr) of the newest frame
-        self._latest_jpeg = None
-        self._jpeg_src = None  # frame the cached JPEG was encoded from
+        self._latest = None  # (depth, bgr) of the most recently processed frame
+        self._jpeg_cache = (None, None)  # (frame, jpeg)
         self._kind = None  # "depth" | "rgb" once a frame arrived
         self._prev, self._last = {}, {}
         self._store_retry_at = float("-inf")
         self._frames, self._fps, self._fps_t = 0, 0.0, clock()
         self._stop = threading.Event()
         self._wake = threading.Event()
-        self._pending = deque(maxlen=1)
+        self._pending = deque(maxlen=2 * self._detection_fps)
         self._camera_thread = None
         self._relearn = threading.Event()
         self.api = "up"  # The CLI reports actual listener state.
@@ -119,23 +118,25 @@ class Monitor:
             self._armed = bool(value)
 
     def live_jpeg(self):
-        """Encode the newest frame on demand; cached until the next frame arrives."""
+        """Encode the most recently processed frame on demand."""
         latest = self._latest
         if latest is None:
             return None
-        if self._latest_jpeg is None or self._jpeg_src is not latest:
-            self._latest_jpeg, self._jpeg_src = to_jpeg(*latest, self.cfg.depth.max_mm), latest
-        return self._latest_jpeg
+        cached_frame, jpeg = self._jpeg_cache
+        if jpeg is None or cached_frame is not latest:
+            jpeg = to_jpeg(*latest, self.cfg.depth.max_mm)
+            self._jpeg_cache = (latest, jpeg)
+        return jpeg
 
     def step(self) -> bool:
-        """Process the latest sampled frame and any available audio."""
+        """Process the oldest queued frame and any available audio."""
         if self._source is not None and self._camera_thread is None:
             self._capture_step()
         if self._stop.is_set():
             return False
         did = False
         if self._pending:
-            self._on_frame(*self._pending.pop())
+            self._on_frame(*self._pending.popleft())
             did = True
         if self._mic is not None and self._voice is not None:
             n = self._mic.read_available
@@ -241,13 +242,14 @@ class Monitor:
         audio_poll = 0.05 if self._mic is not None else None
         while not self._stop.is_set():
             self._wake.clear()
+            poll = audio_poll
             try:
                 self.step()
             except Exception:
                 log.exception("monitor step failed")
-                self._stop.wait(1.0)
-            if not self._stop.is_set():
-                self._wake.wait(audio_poll)
+                poll = 1.0
+            if not self._stop.is_set() and not self._pending:
+                self._wake.wait(poll)
 
     def start(self):
         if self._source is not None:
@@ -269,6 +271,7 @@ class Monitor:
                 thread.join(timeout=5)
                 if thread.is_alive():
                     log.error("%s thread did not stop", thread.name)
+        self._pending.clear()
         if self._mic is not None:
             try:
                 self._mic.stop()

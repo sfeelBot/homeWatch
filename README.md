@@ -1,7 +1,7 @@
 # homeWatch
 
 Personal home-security monitor: Intel RealSense D435i + microphone on a Windows PC,
-real-time alerts to a personal Android app.
+with alerts sent to a personal Android app.
 
 Status: early development. Not yet tested on a real phone or with the D435i.
 
@@ -69,11 +69,17 @@ For a manual launch with logging, run `.venv\Scripts\python.exe -m homewatch --d
 `camera.fps` requests the camera's native rate. Set it to 6 for a RealSense profile
 that supports 6 fps. Camera settings take effect on restart.
 
+Capture queues up to two seconds of sampled frames (12 at the default rate).
+The monitor processes them oldest first and checks audio between frames. If the
+queue fills, each new frame drops the oldest queued frame. Shutdown discards
+queued frames.
+
 The monitor converts the existing frame counts and depth learning rate from their
 30 fps reference to the configured detection rate. At the default cap, warmup
 uses six frames and the default person threshold requires two hits. RGB motion
 uses a frame up to 320 pixels wide. Live view and snapshots use the original
-resolution from the sampled frames.
+resolution from the sampled frames. A person alert's snapshot shows the frame
+that triggered it.
 
 ## Network safety
 
