@@ -10,6 +10,13 @@ def test_missing_file_gives_defaults(tmp_path):
     assert load(tmp_path / "nope.json") == Config()
 
 
+def test_saved_capture_fps_gets_independent_default_detection_cap(tmp_path):
+    p = tmp_path / "config.json"
+    p.write_text('{"camera": {"fps": 30}}')
+    camera = load(p).camera
+    assert (camera.fps, camera.detection_fps) == (30, 6)
+
+
 def test_round_trip(tmp_path):
     p = tmp_path / "sub" / "config.json"
     c = Config()
@@ -55,6 +62,7 @@ def test_unknown_keys_ignored(tmp_path):
     ("camera", "width", True),
     ("camera", "width", 848.0),
     ("camera", "fps", 1e9),
+    ("camera", "detection_fps", 0),
     ("depth", "delta_mm", 70000),
     ("depth", "max_mm", 70000),
     ("depth", "min_mm", -1),

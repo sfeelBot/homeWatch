@@ -471,8 +471,9 @@ def test_threshold_change_keeps_background_and_never_resets(tmp_path):
                                      "ntfy": {"url": "https://example.org", "topic": TOPIC}})
     assert r.status_code == 200
     assert mon._depth._bg is bg and mon._depth._ready and called == []
-    assert mon._depth.cfg.delta_mm == 111 and mon._depth.cfg is mon.cfg.depth
-    assert mon._rgb.cfg is mon.cfg.rgb and mon._depth.cfg.roi == (0.2, 0.2, 0.8, 0.8)
+    assert mon._depth.cfg.delta_mm == mon.cfg.depth.delta_mm == 111
+    assert mon._depth.cfg.roi == (0.2, 0.2, 0.8, 0.8)
+    assert mon._depth.cfg.warmup_frames == mon._rgb.cfg.warmup_frames == 6
     assert mon._notifier._url == "https://example.org" and mon._notifier._topic == TOPIC
     mon.store.close()
 

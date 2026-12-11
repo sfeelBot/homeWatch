@@ -63,6 +63,18 @@ the registration and keep your data.
 
 For a manual launch with logging, run `.venv\Scripts\python.exe -m homewatch --data-dir data --log-file data\homewatch.log`.
 
+## Detection rate
+
+`camera.detection_fps` caps video detection in software and defaults to 6 fps.
+`camera.fps` requests the camera's native rate. Set it to 6 for a RealSense profile
+that supports 6 fps. Camera settings take effect on restart.
+
+The monitor converts the existing frame counts and depth learning rate from their
+30 fps reference to the configured detection rate. At the default cap, warmup
+uses six frames and the default person threshold requires two hits. RGB motion
+uses a frame up to 320 pixels wide. Live view and snapshots use the original
+resolution from the sampled frames.
+
 ## Network safety
 
 - The API binds to `127.0.0.1` by default. For phone access set `server.api_host` in

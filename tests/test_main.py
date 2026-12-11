@@ -3,12 +3,19 @@ import logging
 import signal
 import socket
 import sys
+from contextlib import nullcontext
 from logging.handlers import RotatingFileHandler
 
 import pytest
 
 from homewatch import __main__ as cli
 from homewatch.__main__ import ensure_token
+
+
+@pytest.fixture
+def no_admin_socket(monkeypatch):
+    """Startup wiring tests supply a fake server or fail before serving."""
+    monkeypatch.setattr(cli, "_listener", lambda *_: nullcontext())
 
 
 def test_token_created_once_and_printed_once(tmp_path, capsys):
@@ -24,7 +31,7 @@ def test_first_run_token_with_no_console(tmp_path, monkeypatch):
     assert ensure_token(tmp_path) == (tmp_path / "token").read_text()
 
 
-def test_file_log_rotates_and_redacts_messages_and_tracebacks(tmp_path, monkeypatch):
+def test_file_log_rotates_and_redacts_messages_and_tracebacks(tmp_path, monkeypatch, no_admin_socket):
     from homewatch.config import Config
 
     cfg = Config()
@@ -80,7 +87,7 @@ def test_websocket_library_installed():
     assert any(importlib.util.find_spec(m) for m in ("websockets", "wsproto"))
 
 
-def test_main_wires_up_without_hardware(tmp_path, monkeypatch, capsys):
+def test_main_wires_up_without_hardware(tmp_path, monkeypatch, capsys, no_admin_socket):
     from homewatch import __main__ as m
     seen = {}
 
@@ -192,7 +199,7 @@ def test_api_stops_during_long_retry_wait(monkeypatch):
     asyncio.run(check())
 
 
-def test_main_starts_with_api_down_and_wires_admin(tmp_path, monkeypatch):
+def test_main_starts_with_api_down_and_wires_admin(tmp_path, monkeypatch, no_admin_socket):
     from homewatch import __main__ as m
     seen = {}
 
@@ -235,7 +242,7 @@ def test_server_disables_identifying_header():
     assert _server(object(), "127.0.0.1", 8790).config.server_header is False
 
 
-def test_startup_failure_closes_open_resources(tmp_path, monkeypatch):
+def test_startup_failure_closes_open_resources(tmp_path, monkeypatch, no_admin_socket):
     from homewatch import __main__ as m
     closed = []
 
@@ -257,7 +264,7 @@ def test_startup_failure_closes_open_resources(tmp_path, monkeypatch):
     assert closed == ["monitor", "store"]
 
 
-def test_monitor_construction_failure_closes_open_hardware(tmp_path, monkeypatch):
+def test_monitor_construction_failure_closes_open_hardware(tmp_path, monkeypatch, no_admin_socket):
     from homewatch import __main__ as m
     closed = []
 

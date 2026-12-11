@@ -22,7 +22,8 @@ class CameraConfig:
     webcam_index: int = 0
     width: int = 848
     height: int = 480
-    fps: int = 30
+    fps: int = 30  # requested device rate
+    detection_fps: int = 6  # software cap, even if the device ignores fps
 
 
 @dataclass
@@ -97,6 +98,7 @@ class Config:
         _check(0 <= c.webcam_index <= 64, "camera.webcam_index")
         _check(0 < c.width <= 8192 and 0 < c.height <= 8192, "camera.width/height")
         _check(0 < c.fps <= 240, "camera.fps")
+        _check(0 < c.detection_fps <= 30, "camera.detection_fps")
         _check(0 <= d.min_mm < d.max_mm <= 65535, "depth.min_mm/max_mm")
         _check(0 < d.delta_mm <= 65535, "depth.delta_mm")
         _check(0 < d.min_area_px <= c.width * c.height, "depth.min_area_px")

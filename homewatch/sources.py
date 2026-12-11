@@ -11,12 +11,21 @@ class RealSenseCamera:
 
     def __init__(self, pipeline, align):
         self._pipe, self._align = pipeline, align
+        self._frameset = None
 
-    def read(self, timeout_ms=2000):
+    def grab(self, timeout_ms=2000):
+        try:
+            self._frameset = self._pipe.wait_for_frames(timeout_ms)
+            return bool(self._frameset)
+        except Exception:
+            log.exception("realsense read failed")
+            return False
+
+    def retrieve(self):
         """-> (depth_mm, bgr) or None on timeout/error."""
         import numpy as np
         try:
-            fs = self._align.process(self._pipe.wait_for_frames(timeout_ms))
+            fs = self._align.process(self._frameset)
             d, c = fs.get_depth_frame(), fs.get_color_frame()
             if not d or not c:
                 return None
@@ -24,6 +33,9 @@ class RealSenseCamera:
         except Exception:
             log.exception("realsense read failed")
             return None
+
+    def read(self, timeout_ms=2000):
+        return self.retrieve() if self.grab(timeout_ms) else None
 
     def close(self):
         try:
@@ -40,7 +52,7 @@ class Webcam:
         self._warned = False
 
     def read(self):
-        """-> (None, bgr) or None."""
+        """-> (None, bgr) or None. DSHOW grab() can return immediately."""
         try:
             ok, frame = self._cap.read()
         except Exception:

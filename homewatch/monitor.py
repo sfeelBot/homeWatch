@@ -2,18 +2,38 @@
 import logging
 import threading
 import time
+from collections import deque
+from dataclasses import replace
 
 import cv2
 
 from .config import Config
 from .detect_audio import make_voice_detector
 from .detect_depth import DepthDetector
-from .detect_rgb import RgbDetector
+from .detect_rgb import DEFAULT_HISTORY, RgbDetector
 from .notify import Notifier
 from .sources import open_mic
 
 log = logging.getLogger(__name__)
 STORE_RETRY_SECONDS = 5
+TIMING_REFERENCE_FPS = 30
+MIN_CAPTURE_INTERVAL = 1 / 240  # Allow the highest supported camera FPS.
+
+
+def _detector_timing(cfg, fps):
+    """Translate persisted 30 fps settings into the detector's frame units."""
+    def count(frames, minimum=1):
+        return max(minimum, round(frames * fps / TIMING_REFERENCE_FPS)) if frames else 0
+
+    def common(section):
+        return dict(warmup_frames=count(section.warmup_frames),
+                    consecutive_frames=count(section.consecutive_frames,
+                                             min(2, section.consecutive_frames)),
+                    hold_frames=count(section.hold_frames))
+
+    depth = replace(cfg.depth, **common(cfg.depth), adopt_frames=count(cfg.depth.adopt_frames),
+                    learn_rate=1 - (1 - cfg.depth.learn_rate) ** (TIMING_REFERENCE_FPS / fps))
+    return depth, replace(cfg.rgb, **common(cfg.rgb))
 
 
 def open_audio(cfg):
@@ -46,8 +66,13 @@ class Monitor:
                  clock=time.monotonic):
         self.cfg, self.store, self._source = cfg, store, source
         self._voice, self._mic = voice, mic
-        self._depth = depth_det or DepthDetector(cfg.depth)
-        self._rgb = rgb_det or RgbDetector(cfg.rgb)
+        self._detection_fps = cfg.camera.detection_fps
+        self._frame_period = 1 / self._detection_fps
+        self._next_frame = None
+        depth_cfg, rgb_cfg = _detector_timing(cfg, self._detection_fps)
+        self._depth = depth_det or DepthDetector(depth_cfg)
+        self._rgb = rgb_det or RgbDetector(rgb_cfg, history=round(
+            DEFAULT_HISTORY * self._detection_fps / TIMING_REFERENCE_FPS))
         self._notifier, self._on_event, self._clock = notifier, on_event, clock
         self._armed_lock = threading.Lock()
         self._armed = cfg.alerts.armed
@@ -59,6 +84,9 @@ class Monitor:
         self._store_retry_at = float("-inf")
         self._frames, self._fps, self._fps_t = 0, 0.0, clock()
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._pending = deque(maxlen=1)
+        self._camera_thread = None
         self._relearn = threading.Event()
         self.api = "up"  # The CLI reports actual listener state.
         self._thread = None
@@ -72,7 +100,7 @@ class Monitor:
         """Hot-swap settings. Detectors read their section every frame, so swapping the
         reference is enough; they are never reset (that would relearn the background)."""
         notifier = Notifier(cfg.ntfy.url, cfg.ntfy.topic)  # the only step that can fail: first
-        self._depth.cfg, self._rgb.cfg = cfg.depth, cfg.rgb
+        self._depth.cfg, self._rgb.cfg = _detector_timing(cfg, self._detection_fps)
         self._notifier = notifier
         self.cfg = cfg
 
@@ -100,15 +128,15 @@ class Monitor:
         return self._latest_jpeg
 
     def step(self) -> bool:
-        """One pass over camera and mic. -> True if any data was processed."""
+        """Process the latest sampled frame and any available audio."""
+        if self._source is not None and self._camera_thread is None:
+            self._capture_step()
+        if self._stop.is_set():
+            return False
         did = False
-        if self._source is not None:
-            got = self._source.read()
-            if self._stop.is_set():
-                return False
-            if got is not None:
-                self._on_frame(*got)
-                did = True
+        if self._pending:
+            self._on_frame(*self._pending.pop())
+            did = True
         if self._mic is not None and self._voice is not None:
             n = self._mic.read_available
             if n:
@@ -116,6 +144,50 @@ class Monitor:
                 self._edge("voice", "audio", self._voice.feed(bytes(data)), {})
                 did = True
         return did
+
+    def _capture_step(self):
+        grab = getattr(self._source, "grab", None)
+        frame = None
+        if grab is not None:
+            if not grab():
+                return False
+        else:
+            frame = self._source.read()
+            if frame is None:
+                return False
+        if self._stop.is_set():
+            return False
+        now = self._clock()
+        period = self._frame_period
+        # Allow a little arrival jitter at native 6 fps while keeping the long-run cap.
+        due = self._next_frame
+        if due is not None and now + min(0.005, period / 20) < due:
+            return True
+        if grab is not None:
+            frame = self._source.retrieve()
+            if frame is None:
+                return False
+        # Keep phase through ordinary capture jitter and discard missed time slots.
+        self._next_frame = (now + period if due is None or now >= due + period
+                            else max(due + period, now + 0.8 * period))
+        if not self._stop.is_set():
+            self._pending.append(frame)
+            self._wake.set()
+        return True
+
+    def _capture(self):
+        while not self._stop.is_set():
+            started = self._clock()
+            try:
+                if not self._capture_step():
+                    self._stop.wait(0.05)
+                    continue
+                remaining = MIN_CAPTURE_INTERVAL - (self._clock() - started)
+                if remaining > 0:
+                    self._stop.wait(remaining)
+            except Exception:
+                log.exception("camera step failed")
+                self._stop.wait(1.0)
 
     def _on_frame(self, depth, bgr):
         if self._relearn.is_set():
@@ -166,31 +238,37 @@ class Monitor:
             self._notifier.notify(f"homeWatch: {kind}", f"{kind} detected ({source})")
 
     def _run(self):
+        audio_poll = 0.05 if self._mic is not None else None
         while not self._stop.is_set():
+            self._wake.clear()
             try:
-                did = self.step()
+                self.step()
             except Exception:
                 log.exception("monitor step failed")
-                did = False
                 self._stop.wait(1.0)
-            if not did:
-                self._stop.wait(0.05)
+            if not self._stop.is_set():
+                self._wake.wait(audio_poll)
 
     def start(self):
+        if self._source is not None:
+            self._camera_thread = threading.Thread(target=self._capture, name="camera", daemon=True)
+            self._camera_thread.start()
         self._thread = threading.Thread(target=self._run, name="monitor", daemon=True)
         self._thread.start()
 
     def close(self):
         self._stop.set()
+        self._wake.set()
         if self._source is not None:
             try:
                 self._source.close()
             except Exception:
                 log.exception("camera close failed")
-        if self._thread:
-            self._thread.join(timeout=5)
-            if self._thread.is_alive():
-                log.error("monitor thread did not stop")
+        for thread in (self._camera_thread, self._thread):
+            if thread is not None and thread.ident is not None:
+                thread.join(timeout=5)
+                if thread.is_alive():
+                    log.error("%s thread did not stop", thread.name)
         if self._mic is not None:
             try:
                 self._mic.stop()

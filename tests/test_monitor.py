@@ -1,7 +1,12 @@
 import logging
 import threading
+from itertools import count
+from queue import Queue
+from types import SimpleNamespace
 
+import cv2
 import numpy as np
+import pytest
 
 from homewatch import monitor as mon
 from homewatch.config import Config
@@ -9,6 +14,7 @@ from homewatch.detect_depth import DepthResult
 from homewatch.detect_rgb import RgbResult
 from homewatch.events import EventStore
 from homewatch.monitor import Monitor, to_jpeg
+from homewatch.sources import RealSenseCamera, Webcam
 
 BGR = np.full((48, 64, 3), 90, np.uint8)
 DEPTH = np.full((48, 64), 2000, np.uint16)
@@ -40,6 +46,170 @@ class Clock:
         return self.t
 
 
+@pytest.mark.parametrize("depth", [None, DEPTH], ids=["rgb", "depth"])
+def test_detection_caps_fast_sources_and_keeps_full_frame_jpeg(tmp_path, depth):
+    clock = Clock()
+    bgr = np.zeros((720, 1280, 3), np.uint8)
+    source = Src([(depth, bgr)] * 30)
+    cfg = Config()
+    detector = Det([True] * 30, DepthResult if depth is not None else RgbResult)
+    store, events = EventStore(tmp_path), []
+    m = Monitor(cfg, store, source, depth_det=detector, rgb_det=detector, clock=clock,
+                on_event=events.append)
+    for i in range(30):
+        clock.t = i / 30
+        m.step()
+    assert len(detector.seq) == 24
+    for image in (m.live_jpeg(), store.snapshot_path(events[0]["id"]).read_bytes()):
+        jpeg = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
+        assert jpeg.shape == bgr.shape
+
+
+def test_monitor_uses_webcam_read_on_every_capture(tmp_path):
+    reads, clock = [], Clock()
+    cap = SimpleNamespace(read=lambda: reads.append(clock.t) or (True, BGR))
+    cfg = Config()
+    cfg.camera.detection_fps = 5
+    m = Monitor(cfg, EventStore(tmp_path), Webcam(cap), clock=clock)
+    for i in range(30):
+        clock.t = i / 30
+        m.step()
+    assert len(reads) == 30
+
+
+@pytest.mark.parametrize("operation,capture_time", [
+    ("read", 0), ("grab", 0), ("read", 1 / 30),
+])
+def test_capture_worker_bounds_call_rate_without_delaying_blocking_reads(
+        tmp_path, monkeypatch, operation, capture_time):
+    starts, clock = [], Clock()
+    frame = (None, BGR)
+    result = frame if operation == "read" else True
+    source = SimpleNamespace(retrieve=lambda: frame)
+    m = Monitor(Config(), EventStore(tmp_path), source, clock=clock)
+
+    def capture():
+        starts.append(clock.t)
+        clock.t += capture_time
+        if len(starts) == 11:
+            m._stop.set()
+        return result
+
+    def wait(timeout):
+        clock.t += timeout
+
+    setattr(source, operation, capture)
+    monkeypatch.setattr(m._stop, "wait", wait)
+    m._capture()
+
+    elapsed = starts[-1] - starts[0]
+    assert elapsed == pytest.approx(10 * max(capture_time, 1 / 240))
+
+
+@pytest.mark.parametrize("native_fps", [6, 30])
+def test_realsense_only_aligns_sampled_frames(tmp_path, native_fps):
+    aligned, clock = [], Clock()
+    depth = np.full((480, 848), 2000, np.uint16)
+    color = np.zeros((480, 848, 3), np.uint8)
+    frameset = SimpleNamespace(
+        get_depth_frame=lambda: SimpleNamespace(get_data=lambda: depth),
+        get_color_frame=lambda: SimpleNamespace(get_data=lambda: color),
+    )
+    pipeline = SimpleNamespace(wait_for_frames=lambda _: frameset)
+    align = SimpleNamespace(process=lambda fs: aligned.append(fs) or fs)
+    camera = RealSenseCamera(pipeline, align)
+    cfg = Config()
+    cfg.camera.fps = native_fps
+    m = Monitor(cfg, EventStore(tmp_path), camera, clock=clock)
+    for i in range(native_fps):
+        clock.t = i / native_fps - (0.003 if i % 2 else 0)
+        m.step()
+    assert len(aligned) == 6
+    assert m.status()["camera"] == "depth" and m._latest[0].shape == (480, 848)
+
+
+def test_audio_is_serviced_while_camera_read_blocks(tmp_path):
+    reading, release, fed = (threading.Event() for _ in range(3))
+
+    class BlockingSource:
+        def read(self):
+            reading.set()
+            release.wait(3)
+            return None
+
+        def close(self):
+            release.set()
+
+    class Audio:
+        def feed(self, _):
+            if reading.is_set():
+                fed.set()
+            return False
+
+    m = Monitor(Config(), EventStore(tmp_path), BlockingSource(), voice=Audio(), mic=Mic())
+    m.start()
+    try:
+        assert reading.wait(1)
+        assert fed.wait(1)
+    finally:
+        m.close()
+
+
+def test_slow_detector_gets_latest_frame_instead_of_backlog(tmp_path):
+    started, unblock, drained, detected = (threading.Event() for _ in range(4))
+    incoming = Queue()
+    seen, clock = [], Clock()
+
+    class Source:
+        def read(self):
+            if clock.t == 3:
+                drained.set()
+            i = incoming.get(timeout=3)
+            if i is None:
+                return None
+            clock.t = i
+            return None, np.full_like(BGR, i)
+
+        def close(self):
+            incoming.put(None)
+
+    class Detector:
+        def update(self, frame):
+            seen.append(int(frame[0, 0, 0]))
+            if len(seen) == 1:
+                started.set()
+                unblock.wait(3)
+            else:
+                detected.set()
+            return RgbResult()
+
+    m = Monitor(Config(), EventStore(tmp_path), Source(), rgb_det=Detector(), clock=clock)
+    incoming.put(0)
+    m.start()
+    try:
+        assert started.wait(1)
+        for i in (1, 2, 3):
+            incoming.put(i)
+        assert drained.wait(1)
+        unblock.set()
+        assert detected.wait(1)
+        assert seen == [0, 3]
+    finally:
+        unblock.set()
+        m.close()
+
+
+def test_detector_timing_preserves_30fps_config_at_lower_rate(tmp_path):
+    cfg = Config()
+    m = Monitor(cfg, EventStore(tmp_path))
+    assert m._rgb.cfg.warmup_frames == m._depth.cfg.warmup_frames == 6
+    assert m._rgb.cfg.consecutive_frames == m._depth.cfg.consecutive_frames == 2
+    assert m._rgb.cfg.hold_frames == m._depth.cfg.hold_frames == 2
+    assert m._depth.cfg.adopt_frames == 12
+    assert m._depth.cfg.learn_rate == pytest.approx(1 - (1 - cfg.depth.learn_rate) ** 5)
+    assert cfg.depth.warmup_frames == 30
+
+
 class Notifier:
     def __init__(self):
         self.calls = []
@@ -55,7 +225,7 @@ def make(tmp_path, seq, frame=(DEPTH, BGR), res=DepthResult, cooldown=60, armed=
     det = Det(seq, res)
     kw = {"depth_det": det} if res is DepthResult else {"rgb_det": det}
     m = Monitor(cfg, store, Src([frame] * len(seq)), notifier=n, on_event=got.append,
-                clock=clock or Clock(), **kw)
+                clock=clock or count(step=0.2).__next__, **kw)
     return m, store, n, got
 
 
@@ -77,9 +247,11 @@ def test_cooldown_then_allows_again(tmp_path):
     clock = Clock()
     m, store, n, got = make(tmp_path, [True, False, True, False, True], clock=clock)
     run(m, 1)
-    m.step(); clock.t = 30; m.step()  # second rising edge inside cooldown
+    clock.t = 1; m.step()
+    clock.t = 30; m.step()  # second rising edge inside cooldown
     assert len(got) == 1
-    m.step(); clock.t = 61; m.step()
+    clock.t = 31; m.step()
+    clock.t = 61; m.step()
     assert len(got) == 2
 
 
@@ -192,7 +364,8 @@ def test_apply_swaps_sections_without_reset_and_rebuilds_notifier(tmp_path):
     new.depth.delta_mm = 123
     new.ntfy.topic = "t" * 20
     m.apply(new)
-    assert m.cfg is new and m._depth.cfg is new.depth and m._rgb.cfg is new.rgb
+    assert m.cfg is new and m._depth.cfg.delta_mm == 123
+    assert m._depth.cfg.warmup_frames == m._rgb.cfg.warmup_frames == 6
     assert m._notifier._topic == "t" * 20
 
 

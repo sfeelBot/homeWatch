@@ -1,4 +1,6 @@
+import cv2
 import numpy as np
+import pytest
 
 from homewatch.config import RgbConfig
 from homewatch.detect_rgb import RgbDetector, _pad_bbox
@@ -125,3 +127,35 @@ def test_hog_crop_is_padded(monkeypatch):
     frame = scene()
     d._hog_confirm(frame, (200, 100, 100, 100))  # padded to 150x150 -> scaled to 256 high
     assert seen and seen[0][0] == 256 and seen[0][1] == 256
+
+
+def test_downscaled_motion_preserves_roi_area_and_full_frame_confirm(monkeypatch):
+    cfg = RgbConfig(roi=(321 / 1280, 181 / 720, 959 / 1280, 539 / 720), warmup_frames=6,
+                    consecutive_frames=1, require_person=True)
+    seen = []
+    detector = RgbDetector(cfg, confirm=lambda frame, bbox: seen.append((frame, bbox)) or True)
+    subtractor = cv2.createBackgroundSubtractorMOG2
+    shapes = []
+
+    class Mog:
+        def __init__(self, **kwargs):
+            self.mog = subtractor(**kwargs)
+
+        def apply(self, frame):
+            shapes.append(frame.shape)
+            return self.mog.apply(frame)
+
+    monkeypatch.setattr(cv2, "createBackgroundSubtractorMOG2", Mog)
+    frame = np.full((720, 1280, 3), 90, np.uint8)
+    for _ in range(cfg.warmup_frames):
+        detector.update(frame)
+    outside = frame.copy()
+    outside[200:400, :200] = 230
+    assert detector.update(outside).area_frac == 0
+    inside = frame.copy()
+    inside[160:360, 280:560] = 230
+    result = detector.update(inside)
+    assert shapes and all(shape == (180, 320, 3) for shape in shapes)
+    assert result.person and result.bbox == (321, 181, 239, 179)
+    assert result.area_frac == pytest.approx(239 * 179 / (638 * 358))
+    assert seen[0][0] is inside and seen[0][1] == result.bbox
