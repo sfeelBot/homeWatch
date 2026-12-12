@@ -9,7 +9,9 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from .monitor import ArmConflict
 
 _bearer = HTTPBearer(auto_error=False)
 BOUNDARY = "hwframe"
@@ -68,6 +70,18 @@ class Hub:
 
 class ArmBody(BaseModel):
     armed: bool
+
+
+class AutoArmBody(BaseModel):
+    instance_id: str = Field(min_length=1, max_length=64)
+    expected_rev: int = Field(ge=0, strict=True)
+
+
+class LeaseBody(AutoArmBody):
+    ttl_s: int = Field(ge=60, le=7200, strict=True)
+    lease_id: str | None = Field(default=None, min_length=1, max_length=64)
+    operation_id: str | None = Field(default=None, min_length=1, max_length=64)
+    expected_operation_id: str | None = Field(default=None, min_length=1, max_length=64)
 
 
 def _ok(token: str, given) -> bool:
@@ -149,6 +163,20 @@ def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5) -> Fas
     def arm(body: ArmBody):
         monitor.armed = body.armed
         return monitor.status()
+
+    @app.post("/api/lease", dependencies=[Depends(auth)])
+    def lease(body: LeaseBody):
+        try:
+            return monitor.lease(**body.model_dump())
+        except ArmConflict as error:
+            raise HTTPException(409, str(error)) from error
+
+    @app.post("/api/auto-arm", dependencies=[Depends(auth)])
+    def auto_arm(body: AutoArmBody):
+        try:
+            return monitor.auto_arm(**body.model_dump())
+        except ArmConflict as error:
+            raise HTTPException(409, str(error)) from error
 
     @app.websocket("/api/ws")
     async def ws(websocket: WebSocket, given: str = Query("", alias="token")):

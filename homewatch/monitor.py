@@ -1,5 +1,7 @@
 """Frame/audio loop: detectors -> rising edge + cooldown + armed -> event, snapshot, push."""
 import logging
+import math
+import uuid
 import threading
 import time
 from collections import deque
@@ -60,6 +62,10 @@ def to_jpeg(depth, bgr, max_mm=6000):
     return buf.tobytes() if ok else None
 
 
+class ArmConflict(Exception):
+    pass
+
+
 class Monitor:
     def __init__(self, cfg: Config, store, source=None, voice=None, mic=None,
                  depth_det=None, rgb_det=None, notifier=None, on_event=None,
@@ -76,10 +82,18 @@ class Monitor:
         self._notifier, self._on_event, self._clock = notifier, on_event, clock
         self._armed_lock = threading.Lock()
         self._armed = cfg.alerts.armed
+        self._arm_rev = 0
+        self._instance_id = uuid.uuid4().hex
+        self._lease_id = None
+        self._lease_deadline = None
+        self._lease_operation_id = None
+        self._lease_operations = set()
+        self._lease_start_operation_id = None
         self._latest = None  # (depth, bgr) of the most recently processed frame
         self._jpeg_cache = (None, None)  # (frame, jpeg)
         self._kind = None  # "depth" | "rgb" once a frame arrived
         self._prev, self._last = {}, {}
+        self._edge_reset = 0
         self._store_retry_at = float("-inf")
         self._frames, self._fps, self._fps_t = 0, 0.0, clock()
         self._stop = threading.Event()
@@ -91,9 +105,86 @@ class Monitor:
         self._thread = None
 
     def status(self) -> dict:
+        with self._armed_lock:
+            now = self._clock()
+            self._expire_locked(now)
+            return self._status_locked(now)
+
+    def _status_locked(self, now):
         camera = None if self._source is None else (self._kind or "starting")
         return {"camera": camera, "mic": None if self._mic is None else "on",
-                "armed": self.armed, "fps": round(self._fps, 1), "api": self.api}
+                "armed": self._armed, "fps": round(self._fps, 1), "api": self.api,
+                "instance_id": self._instance_id, "arm_rev": self._arm_rev,
+                "lease": self._lease_locked(now),
+                "lease_start_operation_id": self._lease_start_operation_id}
+
+    def _lease_locked(self, now):
+        if self._lease_deadline is None:
+            return None
+        return {"lease_id": self._lease_id,
+                "expires_in_s": math.ceil(self._lease_deadline - now),
+                "operation_id": self._lease_operation_id}
+
+    def _reset_edges_locked(self):
+        self._prev.clear()
+        self._edge_reset += 1
+
+    def _write_arm_locked(self, armed):
+        if armed and not self._armed:
+            self._reset_edges_locked()
+        self._armed = armed
+        self._arm_rev += 1
+        self._lease_id = self._lease_deadline = None
+        self._lease_operation_id = self._lease_start_operation_id = None
+        self._lease_operations.clear()
+
+    def _expire_locked(self, now):
+        if self._lease_deadline is not None and now >= self._lease_deadline:
+            start_operation_id = self._lease_start_operation_id
+            self._write_arm_locked(True)
+            self._lease_start_operation_id = start_operation_id
+
+    def _check_baseline_locked(self, instance_id, expected_rev):
+        if instance_id != self._instance_id or expected_rev != self._arm_rev:
+            raise ArmConflict("stale_baseline")
+
+    def auto_arm(self, instance_id, expected_rev):
+        with self._armed_lock:
+            now = self._clock()
+            self._expire_locked(now)
+            self._check_baseline_locked(instance_id, expected_rev)
+            self._write_arm_locked(True)
+            return self._status_locked(now)
+
+    def lease(self, instance_id, expected_rev, ttl_s, lease_id, operation_id=None,
+              expected_operation_id=None):
+        with self._armed_lock:
+            now = self._clock()
+            self._expire_locked(now)
+            self._check_baseline_locked(instance_id, expected_rev)
+            starting = lease_id is None
+            if starting:
+                if not self._armed:
+                    raise ArmConflict("already_disarmed")
+                lease_id = uuid.uuid4().hex
+            elif lease_id != self._lease_id:
+                raise ArmConflict("inactive_lease")
+            elif (operation_id is None or operation_id in self._lease_operations
+                  or expected_operation_id != self._lease_operation_id):
+                raise ArmConflict("stale_lease_operation")
+            deadline = now + ttl_s
+            response = {"lease_id": lease_id, "expires_in_s": math.ceil(deadline - now),
+                        "operation_id": operation_id, "arm_rev": self._arm_rev + starting}
+            if starting:
+                self._write_arm_locked(False)
+                self._lease_start_operation_id = operation_id
+            self._lease_id = lease_id
+            self._lease_deadline = deadline
+            self._lease_operation_id = operation_id
+            if operation_id is not None:
+                self._lease_operations.add(operation_id)
+            self._wake.set()
+            return response
 
     def apply(self, cfg: Config) -> None:
         """Hot-swap settings. Detectors read their section every frame, so swapping the
@@ -110,12 +201,14 @@ class Monitor:
     @property
     def armed(self):
         with self._armed_lock:
+            self._expire_locked(self._clock())
             return self._armed
 
     @armed.setter
     def armed(self, value):
         with self._armed_lock:
-            self._armed = bool(value)
+            self._expire_locked(self._clock())
+            self._write_arm_locked(bool(value))
 
     def live_jpeg(self):
         """Encode the most recently processed frame on demand."""
@@ -195,7 +288,8 @@ class Monitor:
             self._relearn.clear()
             self._depth.reset()
             self._rgb.reset()
-            self._prev.clear()
+            with self._armed_lock:
+                self._reset_edges_locked()
             log.info("background relearn requested")
         self._latest = (depth, bgr)
         now = self._clock()
@@ -212,21 +306,26 @@ class Monitor:
             self._edge("person", "rgb", r.person, {"area_frac": round(r.area_frac, 4)})
 
     def _edge(self, kind, source, active, detail):
-        rising = active and not self._prev.get(kind, False)
-        self._prev[kind] = active
-        if not rising or not self.armed:
-            return
-        now = self._clock()
-        if now - self._last.get(kind, float("-inf")) < self.cfg.alerts.cooldown_s:
-            return
-        if now < self._store_retry_at:
-            self._prev[kind] = False
-            return
+        with self._armed_lock:
+            now = self._clock()
+            self._expire_locked(now)
+            rising = active and not self._prev.get(kind, False)
+            self._prev[kind] = active
+            if not rising or not self._armed:
+                return
+            if now - self._last.get(kind, float("-inf")) < self.cfg.alerts.cooldown_s:
+                return
+            if now < self._store_retry_at:
+                self._prev[kind] = False
+                return
+            edge_reset = self._edge_reset
         jpeg = self.live_jpeg()
         try:
             ev = self.store.add(kind, source, detail, jpeg, keep=self.cfg.alerts.snapshot_keep)
         except Exception as e:  # noqa: BLE001 - any failed write must leave the detection retryable.
-            self._prev[kind] = False
+            with self._armed_lock:
+                if edge_reset == self._edge_reset:
+                    self._prev[kind] = False
             self._store_retry_at = self._clock() + STORE_RETRY_SECONDS
             log.warning("event storage failed (%s); retrying detections in %s seconds",
                         type(e).__name__, STORE_RETRY_SECONDS)
@@ -249,6 +348,12 @@ class Monitor:
                 log.exception("monitor step failed")
                 poll = 1.0
             if not self._stop.is_set() and not self._pending:
+                with self._armed_lock:
+                    now = self._clock()
+                    self._expire_locked(now)
+                    if self._lease_deadline is not None:
+                        lease_wait = self._lease_deadline - now
+                        poll = lease_wait if poll is None else min(poll, lease_wait)
                 self._wake.wait(poll)
 
     def start(self):

@@ -347,6 +347,28 @@ def test_storage_failure_rate_limits_retries_and_still_delivers(tmp_path, monkey
     assert caplog.text.count("event storage failed") == 2
 
 
+def test_failed_event_write_retries_after_noop_arm(tmp_path, monkeypatch):
+    clock = Clock()
+    m, store, _, events = make(tmp_path, [True, True], clock=clock)
+    real_add = store.add
+    revisions = []
+
+    def arm_then_fail(*args, **kwargs):
+        status = m.status()
+        revisions.append(m.auto_arm(status["instance_id"], status["arm_rev"])["arm_rev"])
+        raise OSError("temporary storage failure")
+
+    before = m.status()["arm_rev"]
+    monkeypatch.setattr(store, "add", arm_then_fail)
+    m.step()
+    assert not events
+    assert revisions == [before + 1]
+    monkeypatch.setattr(store, "add", real_add)
+    clock.t = 5
+    m.step()
+    assert len(events) == 1
+
+
 def test_disarmed_no_event_and_arm_toggle(tmp_path):
     m, store, n, got = make(tmp_path, [True, False, True], armed=False)
     run(m, 2)
@@ -364,7 +386,10 @@ def test_rgb_used_when_color_only(tmp_path):
 
 def test_no_camera_status_and_loop_survives(tmp_path):
     m = Monitor(Config(), EventStore(tmp_path))
-    assert m.status() == {"camera": None, "mic": None, "armed": True, "fps": 0.0, "api": "up"}
+    status = m.status()
+    assert status.pop("instance_id")
+    assert status == {"camera": None, "mic": None, "armed": True, "fps": 0.0, "api": "up",
+                      "arm_rev": 0, "lease": None, "lease_start_operation_id": None}
     assert m.step() is False and m.live_jpeg() is None
     m.start()
     m.close()

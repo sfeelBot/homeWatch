@@ -1,5 +1,7 @@
 """Development-only phone API with synthetic frames and security events."""
 import argparse
+import asyncio
+import json
 import os
 import threading
 from tempfile import TemporaryDirectory
@@ -8,31 +10,20 @@ import cv2
 import numpy as np
 import uvicorn
 
+from homewatch.config import Config
+from homewatch.monitor import Monitor
 from homewatch.events import EventStore
 from homewatch.server import Hub, make_api_app
 
 
-class FakeMonitor:
+class FakeMonitor(Monitor):
     def __init__(self):
+        super().__init__(Config(), None, source=object())
         self._lock = threading.Lock()
-        self._armed = True
+        self._kind, self._fps = "rgb", 5.0
         self._frame_number = 0
         self._jpeg = b""
         self.next_frame()
-
-    @property
-    def armed(self):
-        with self._lock:
-            return self._armed
-
-    @armed.setter
-    def armed(self, value):
-        with self._lock:
-            self._armed = bool(value)
-
-    def status(self):
-        return {"camera": "rgb", "mic": None, "armed": self.armed,
-                "fps": 5.0, "api": "up"}
 
     def live_jpeg(self):
         with self._lock:
@@ -74,10 +65,35 @@ class EventPublisher:
                 self.hub.publish(event)
 
 
+def trace_arm_requests(app, monitor, trace):
+    lock = asyncio.Lock()
+
+    @app.middleware("http")
+    async def record(request, call_next):
+        path = request.url.path
+        if (path, request.method) not in {
+            ("/api/status", "GET"), ("/api/arm", "POST"),
+            ("/api/lease", "POST"), ("/api/auto-arm", "POST"),
+        }:
+            return await call_next(request)
+        async with lock:
+            body = await request.body()
+            response = await call_next(request)
+            status = monitor.status()
+            record = {"path": path, "armed": status["armed"], "arm_rev": status["arm_rev"],
+                      "lease_active": status["lease"] is not None,
+                      "accepted": response.status_code == 200}
+            if record["accepted"] and path == "/api/arm":
+                record["body"] = {"armed": json.loads(body)["armed"]}
+            trace(record)
+            return response
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--token", default=os.environ.get("HOMEWATCH_TOKEN"))
     parser.add_argument("--port", type=int, default=8790)
+    parser.add_argument("--trace-arm", action="store_true", help="print ordered synthetic arm/status records")
     parser.add_argument("--interval", type=float, default=4.0)
     args = parser.parse_args(argv)
     if not args.token:
@@ -95,9 +111,11 @@ def main(argv=None):
         monitor, store, hub = FakeMonitor(), EventStore(data_dir), Hub()
         publisher = EventPublisher(monitor, store, hub, args.interval)
         app = make_api_app(args.token, monitor, store, hub)
+        if args.trace_arm:
+            trace_arm_requests(app, monitor, lambda record: print(json.dumps(record), flush=True))
         publisher.start()
         try:
-            uvicorn.run(app, host="127.0.0.1", port=args.port)
+            uvicorn.run(app, host="127.0.0.1", port=args.port, access_log=not args.trace_arm)
         finally:
             publisher.close()
             store.close()
