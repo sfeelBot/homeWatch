@@ -107,6 +107,7 @@ fun HomeWatchApp(
     alertsEnabled: Boolean,
     notificationPermissionMissing: Boolean,
     onAlertsEnabledChange: (Boolean) -> Unit,
+    automation: @Composable () -> Unit,
 ) {
     val state = controller.state
     HomeWatchTheme {
@@ -123,6 +124,7 @@ fun HomeWatchApp(
                 controller::retryLive,
                 controller::showHome,
                 controller::showEvents,
+                automation,
             )
             AppScreen.EVENTS -> EventListScreen(
                 state,
@@ -231,6 +233,7 @@ private fun HomeScreen(
     onRetryLive: () -> Unit,
     onHome: () -> Unit,
     onEvents: () -> Unit,
+    automation: @Composable () -> Unit,
 ) {
     Scaffold(
         topBar = {
@@ -265,6 +268,7 @@ private fun HomeScreen(
                 )
             }
             item { LiveView(state, onRetryLive) }
+            item { automation() }
             state.message?.takeUnless { it == UiMessage.TOO_MANY_STREAMS }?.let { message ->
                 item { ErrorMessage(message, Modifier.padding(24.dp)) }
             }

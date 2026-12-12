@@ -58,4 +58,21 @@ class ApiJsonTest {
             )
         }
     }
+
+    @Test fun toleratesLegacyAndNullableAutomationStatus() {
+        val json = JSONObject("{\"camera\":null,\"mic\":null,\"armed\":true,\"fps\":0,\"api\":\"up\"}")
+        org.junit.Assert.assertNull(ApiJson.parseStatus(json).baseline)
+        json.put("instance_id", JSONObject.NULL).put("arm_rev", JSONObject.NULL).put("lease", JSONObject.NULL)
+        org.junit.Assert.assertNull(ApiJson.parseStatus(json).baseline)
+        org.junit.Assert.assertNull(ApiJson.parseStatus(json).lease)
+        json.put("instance_id", "instance").put("arm_rev", 4)
+            .put("lease", JSONObject().put("lease_id", "active").put("expires_in_s", 100))
+        assertEquals(ArmBaseline("instance", 4), ApiJson.parseStatus(json).baseline)
+        assertEquals(Lease("active", 100), ApiJson.parseStatus(json).lease)
+        json.getJSONObject("lease").put("operation_id", "renewal")
+        json.put("lease_start_operation_id", "start")
+        val status = ApiJson.parseStatus(json)
+        assertEquals(Lease("active", 100, "renewal"), status.lease)
+        assertEquals("start", status.leaseStartOperationId)
+    }
 }

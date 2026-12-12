@@ -3,6 +3,7 @@ package dev.homewatch.network
 import java.io.Closeable
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -17,6 +18,7 @@ class ApiClient(
     private val baseUrl: ServerUrl,
     private val token: () -> String,
     httpClient: OkHttpClient = OkHttpClient(),
+    private val onArmCall: (Call) -> Unit = {},
 ) {
     private val http = httpClient.newBuilder()
         .followRedirects(false)
@@ -27,11 +29,39 @@ class ApiClient(
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    fun status(): Status = getJson("/api/status", ApiJson::parseStatus)
+    private val armHttp = http.newBuilder()
+        .callTimeout(10, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
+        .build()
 
-    fun setArmed(armed: Boolean): Status {
-        val body = JSONObject().put("armed", armed).toString().toRequestBody(JSON_MEDIA_TYPE)
-        return executeJson(request("/api/arm").post(body).build(), ApiJson::parseStatus)
+    fun status(): Status =
+        executeJson(request("/api/status").get().build(), ApiJson::parseStatus)
+
+    fun setArmed(armed: Boolean): Status =
+        postArm("/api/arm", JSONObject().put("armed", armed), ApiJson::parseStatus)
+
+    fun autoArm(baseline: ArmBaseline): Status =
+        postArm("/api/auto-arm", baseline.body(), ApiJson::parseStatus)
+
+    fun lease(
+        baseline: ArmBaseline, leaseId: String?, operationId: String? = null, expectedOperationId: String? = null,
+    ): Lease =
+        postArm("/api/lease", baseline.body().put("ttl_s", 3600)
+            .put("lease_id", leaseId ?: JSONObject.NULL).put("operation_id", operationId)
+            .put("expected_operation_id", expectedOperationId)) {
+            val lease = ApiJson.parseLease(it)
+            check(lease.id.isNotBlank() && lease.expiresInS > 0)
+            check(lease.operationId == null || lease.operationId == operationId)
+            check(it.getLong("arm_rev") == baseline.rev + if (leaseId == null) 1 else 0)
+            lease
+        }
+
+    private fun ArmBaseline.body() = JSONObject().put("instance_id", instanceId)
+        .put("expected_rev", rev)
+
+    private fun <T> postArm(path: String, json: JSONObject, parse: (JSONObject) -> T): T {
+        val body = json.toString().toRequestBody(JSON_MEDIA_TYPE)
+        return executeJson(request(path).post(body).build(), parse)
     }
 
     fun events(limit: Int = 50, before: Long? = null): List<Event> {
@@ -69,14 +99,11 @@ class ApiClient(
     internal val webSocketPingIntervalMillis: Long
         get() = http.pingIntervalMillis.toLong()
 
-    private fun <T> getJson(path: String, parse: (JSONObject) -> T): T =
-        executeBody(request(path).get().build()) { parse(JSONObject(it)) }
-
     private fun <T> executeJson(request: Request, parse: (JSONObject) -> T): T =
-        executeBody(request) { parse(JSONObject(it)) }
+        executeBody(request, armHttp) { parse(JSONObject(it)) }
 
-    private fun <T> executeBody(request: Request, parse: (String) -> T): T =
-        execute(request).use { response ->
+    private fun <T> executeBody(request: Request, client: OkHttpClient = http, parse: (String) -> T): T =
+        execute(request, client).use { response ->
             val body = response.body?.string()
                 ?: throw ApiException(response.code, "Missing response body")
             try {
@@ -89,7 +116,9 @@ class ApiClient(
         }
 
     private fun execute(request: Request, client: OkHttpClient = http): Response {
-        val response = client.newCall(request).execute()
+        val call = client.newCall(request)
+        if (client === armHttp) onArmCall(call)
+        val response = call.execute()
         if (!response.isSuccessful) {
             val code = response.code
             response.close()

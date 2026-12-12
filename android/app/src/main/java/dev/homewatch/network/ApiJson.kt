@@ -10,12 +10,18 @@ enum class ApiState { UP, DOWN }
 enum class EventKind { PERSON, VOICE }
 enum class EventSource { DEPTH, RGB, AUDIO }
 
+data class ArmBaseline(val instanceId: String, val rev: Long)
+data class Lease(val id: String, val expiresInS: Int, val operationId: String? = null)
+
 data class Status(
     val camera: CameraMode?,
     val mic: MicMode?,
     val armed: Boolean,
     val fps: Double,
     val api: ApiState,
+    val baseline: ArmBaseline? = null,
+    val lease: Lease? = null,
+    val leaseStartOperationId: String? = null,
 )
 
 data class Event(
@@ -34,7 +40,17 @@ object ApiJson {
         armed = json.getBoolean("armed"),
         fps = json.getDouble("fps"),
         api = json.requiredEnum("api", ApiState.entries),
+        baseline = json.optString("instance_id").takeUnless { it.isBlank() || json.isNull("instance_id") }
+            ?.let { id -> json.optLong("arm_rev", -1).takeIf { it >= 0 }?.let { ArmBaseline(id, it) } },
+        lease = json.optJSONObject("lease")?.let(::parseLease),
+        leaseStartOperationId = json.optionalString("lease_start_operation_id"),
     )
+
+    fun parseLease(json: JSONObject): Lease =
+        Lease(json.getString("lease_id"), json.getInt("expires_in_s"), json.optionalString("operation_id"))
+
+    private fun JSONObject.optionalString(key: String): String? =
+        if (isNull(key)) null else getString(key)
 
     fun parseEvents(json: JSONArray): List<Event> =
         List(json.length()) { parseEvent(json.getJSONObject(it)) }

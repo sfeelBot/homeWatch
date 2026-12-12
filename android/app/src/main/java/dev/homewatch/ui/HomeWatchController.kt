@@ -13,6 +13,7 @@ import dev.homewatch.network.ServerUrl
 import dev.homewatch.network.Status
 import java.io.Closeable
 import java.io.IOException
+import java.util.UUID
 import java.util.concurrent.Executor
 
 const val EVENT_PAGE_SIZE = 30
@@ -32,6 +33,7 @@ enum class UiMessage {
 class SavedConnection(
     val serverUrl: ServerUrl,
     val token: String,
+    val pairingId: String = UUID.randomUUID().toString(),
 )
 
 interface CredentialsStore {
@@ -99,11 +101,15 @@ class HomeWatchController(
     private val ui: Executor,
     private val allowEmulator: Boolean,
     private val onCredentialsReplaced: () -> Unit = {},
+    private val onManualAccepted: () -> Unit = {},
+    private val manualWrite: (String, () -> Status) -> Status = { _, write -> write() },
     private val imageDecoder: (ByteArray) -> Bitmap? = { bytes ->
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     },
 ) {
+    private var pairingId: String? = null
     private var api: HomeWatchApi? = credentialsStore.load()?.let { saved ->
+        pairingId = saved.pairingId
         apiFactory(saved.serverUrl) { saved.token }
     }
     @Volatile
@@ -143,6 +149,7 @@ class HomeWatchController(
                 ui.execute {
                     onCredentialsReplaced()
                     api = candidateApi
+                    pairingId = candidate.pairingId
                     state = HomeWatchState(screen = AppScreen.HOME, status = status)
                     if (visible) startLive()
                 }
@@ -173,11 +180,18 @@ class HomeWatchController(
 
     fun setArmed(armed: Boolean) {
         val currentApi = api ?: return
+        val expectedPair = pairingId ?: return
         if (state.armBusy) return
+        try {
+            onManualAccepted()
+        } catch (error: Exception) {
+            state = state.copy(message = messageFor(error))
+            return
+        }
         state = state.copy(armBusy = true, message = null)
         worker.execute {
             try {
-                val status = currentApi.setArmed(armed)
+                val status = manualWrite(expectedPair) { currentApi.setArmed(armed) }
                 ui.execute {
                     if (api === currentApi) state = state.copy(status = status, armBusy = false)
                 }
@@ -273,6 +287,10 @@ class HomeWatchController(
         state = state.copy(screen = AppScreen.EVENTS, selectedEvent = null, snapshot = null, message = null)
     }
 
+    fun onAutomationResult() {
+        if (visible && state.screen == AppScreen.HOME && !state.armBusy) refreshStatus()
+    }
+
     fun onStart() {
         visible = true
         if (state.screen == AppScreen.HOME) {
@@ -344,6 +362,7 @@ class HomeWatchController(
             stopLive()
             credentialsStore.clear()
             api = null
+            pairingId = null
             state = HomeWatchState(screen = AppScreen.PAIRING, message = message)
         } else {
             state = state.update().copy(message = message)

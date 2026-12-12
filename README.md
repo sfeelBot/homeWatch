@@ -35,12 +35,39 @@ For a local emulator demo, choose a temporary token and start the synthetic serv
 
 ```powershell
 $env:HOMEWATCH_TOKEN='<temporary-test-token>'
-.venv\Scripts\python tools\fake_server.py
+.venv\Scripts\python tools\fake_server.py --port 18790 --trace-arm
 ```
 
-Pair the emulator with `http://10.0.2.2:8790` and the same temporary token. The tool binds
+Pair the emulator with `http://10.0.2.2:18790` and the same temporary token. The tool binds
 only to `127.0.0.1`, stores generated events in a temporary directory, and removes them on
 exit.
+
+### Auto arm by location (v1.1)
+
+On Home, use **Set home here** while at home, choose a radius (100-1,000 m,
+default 150 m), and turn on **Auto arm by location**. Grant precise location.
+Android 8-9 need only the foreground grant. On Android 10 choose **Allow all
+the time** in the permission dialog. On Android 11 and later, open the app's
+location permission in Settings and choose **Allow all the time**. Turning Auto
+off, clearing home, or losing a required location grant cancels automatic checks.
+
+Two fresh fixes on the same side of the boundary confirm an arrival or departure.
+A confirmed departure arms monitoring. An arrival after a confirmed departure
+disarms it for one hour on the PC. The phone tries to renew that lease while
+you're still home. The PC re-arms when the lease expires. A PC restart restores
+the saved armed setting. A manual change cancels the lease, and a manual change
+from the phone pauses automation until the next confirmed transition. Update the
+PC server before using automation.
+
+Background checks usually run about every 15 minutes and can be delayed by Doze,
+battery restrictions, unavailable location, or an offline PC. The app shows
+pending and confirmed actions separately. Checks can resume after reboot and the
+first unlock. After a force-stop, open the app once to resume checks. Automatic
+arming works independently of the alert WebSocket service.
+
+The home location stays on the phone and is encrypted with an Android Keystore
+key dedicated to the feature. The phone sends arm and lease commands without
+coordinates.
 
 ## Privacy
 

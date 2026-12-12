@@ -58,6 +58,49 @@ class ApiClientTest {
     }
 
     @Test
+    fun controlRequestsHaveTenSecondCallTimeoutWhileLiveAndEventsDoNot() {
+        val timeouts = mutableMapOf<String, Long>()
+        val bodies = mutableMapOf<String, org.json.JSONObject>()
+        val http = OkHttpClient.Builder().addInterceptor { chain ->
+            val request = chain.request()
+            val path = request.url.encodedPath
+            timeouts[path] = chain.call().timeout().timeoutNanos()
+            request.body?.let { bodies[path] = org.json.JSONObject(it.toBuffer().readUtf8()) }
+            val json = when (path) {
+                "/api/events" -> "[]"
+                "/api/lease" -> """{"lease_id":"lease","expires_in_s":3600,"arm_rev":2,"operation_id":"start"}"""
+                else -> """{"camera":null,"mic":null,"armed":true,"fps":0,"api":"up","arm_rev":2,"instance_id":"server"}"""
+            }
+            val type = if (path == "/api/live.mjpg") "multipart/x-mixed-replace; boundary=frame"
+                else "application/json"
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                .code(200).message("test").body(json.toResponseBody(type.toMediaType())).build()
+        }.build()
+        val client = ApiClient(ServerUrl.parse("http://127.0.0.1"), { "test" }, http)
+
+        val baseline = ArmBaseline("server", 1)
+        client.status()
+        client.setArmed(false)
+        client.autoArm(baseline)
+        assertEquals("start", client.lease(baseline, null, "start").operationId)
+        client.events()
+        client.openLive().close()
+
+        for (path in listOf("/api/status", "/api/arm", "/api/auto-arm", "/api/lease")) {
+            assertEquals(TimeUnit.SECONDS.toNanos(10), timeouts[path])
+        }
+        assertEquals(0L, timeouts["/api/live.mjpg"])
+        assertEquals(0L, timeouts["/api/events"])
+        assertEquals(setOf("expected_rev", "instance_id", "lease_id", "ttl_s", "operation_id"),
+            bodies.getValue("/api/lease").keys().asSequence().toSet())
+        assertEquals("start", bodies.getValue("/api/lease").getString("operation_id"))
+        assertEquals(3600, bodies.getValue("/api/lease").getInt("ttl_s"))
+        assertEquals(1, bodies.getValue("/api/auto-arm").getInt("expected_rev"))
+        client.lease(baseline.copy(rev = 2), "lease", "start", "previous")
+        assertEquals("previous", bodies.getValue("/api/lease").getString("expected_operation_id"))
+    }
+
+    @Test
     fun rejectsInvalidPagingWithoutSendingARequest() {
         val recorder = RecordingInterceptor { "[]" }
         val api = ApiClient(
