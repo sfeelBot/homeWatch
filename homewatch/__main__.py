@@ -15,6 +15,7 @@ from pathlib import Path
 
 import uvicorn
 
+from .admin import AdminState
 from .config import load
 from .events import EventStore
 from .monitor import Monitor, open_audio
@@ -202,24 +203,22 @@ def _run(data_dir, formatter):
 def _run_monitor(data_dir, cfg, admin_listener, formatter):
     token = formatter.token = ensure_token(data_dir)
     store, hub = EventStore(data_dir), Hub()
-    monitor = cam = mic = None
+    monitor = mic = None
     try:
         voice, mic = open_audio(cfg.audio)
-        cam = open_camera(cfg.camera)
-        if cam is None:
-            log.info("no camera, running without video")
         notifier = Notifier(cfg.ntfy.url, cfg.ntfy.topic)
-        monitor = Monitor(cfg, store, cam, voice, mic, notifier=notifier, on_event=hub.publish)
+        monitor = Monitor(cfg, store, voice=voice, mic=mic, notifier=notifier, on_event=hub.publish,
+                          camera_opener=open_camera)
+        admin = AdminState(data_dir / "config.json", cfg, monitor, store, token)
         monitor.api = "down"
-        monitor.start()
+        monitor.start(open_configured=True)
         formatter.current_topic = lambda: monitor.cfg.ntfy.topic
 
         servers = [
-            _server(make_api_app(token, monitor, store, hub, cfg.server.live_fps),
+            _server(make_api_app(token, monitor, store, hub, cfg.server.live_fps, camera_admin=admin),
                     cfg.server.api_host, cfg.server.api_port,
                     on_status=lambda state: setattr(monitor, "api", state)),
-            _server(make_admin_app(cfg.server.admin_port, data_dir / "config.json", monitor,
-                                   store, token, cfg), "127.0.0.1", cfg.server.admin_port,
+            _server(make_admin_app(cfg.server.admin_port, state=admin), "127.0.0.1", cfg.server.admin_port,
                     listener=admin_listener),
         ]
         asyncio.run(serve(servers))
@@ -227,11 +226,6 @@ def _run_monitor(data_dir, cfg, admin_listener, formatter):
         if monitor is not None:
             monitor.close()
         else:
-            if cam is not None:
-                try:
-                    cam.close()
-                except Exception:
-                    log.exception("camera close failed")
             if mic is not None:
                 try:
                     mic.stop()

@@ -7,14 +7,18 @@ import secrets
 import math
 import threading
 import time
-from dataclasses import asdict
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from . import config as cfgmod
+from .camera import selector
+from .monitor import CameraBusy
 from .server import ArmBody, ConnectionLimit, SlotResponse
 
 log = logging.getLogger(__name__)
@@ -61,6 +65,17 @@ class AdminState:
             raise ApplyError("could not apply config; previous settings restored") from None
         self.saved = new
 
+    def save_camera(self, config):
+        """Commit only the selector. Caller holds the admin lock."""
+        def merge(settings):
+            return replace(settings, camera=replace(
+                settings.camera, mode=config.mode, webcam_index=config.webcam_index))
+
+        saved = merge(self.saved)
+        running = merge(self.running)
+        saved.save(self.path)
+        self.saved, self.running = saved, running
+
     def restart_required(self) -> list[str]:
         return [n for n in cfgmod.diff(self.running, self.saved)
                 if n.startswith(cfgmod.RESTART_PREFIXES)]
@@ -78,22 +93,24 @@ class AdminState:
         with self.lock:
             old = self.saved
             new = cfgmod.from_dict(old, data)
-            sv, osv = new.server, old.server
-            if sv.api_host != osv.api_host and not cfgmod.bind_ok(sv.api_host):
-                raise ValueError("invalid config value: server.api_host (address not on this machine)")
-            for key, host in (("api_port", sv.api_host), ("admin_port", "127.0.0.1")):
-                if getattr(sv, key) != getattr(osv, key) and not cfgmod.port_ok(host, getattr(sv, key)):
-                    raise ValueError(f"invalid config value: server.{key} (port in use)")
-            # a new push host must not inherit the secret topic (it would be sent there)
-            # (a topic typed fresh in the same request is the caller's explicit choice and stays)
-            cleared = bool(new.ntfy.topic) and new.ntfy.topic == old.ntfy.topic and \
-                urlsplit(new.ntfy.url).hostname != urlsplit(old.ntfy.url).hostname
-            if cleared:
-                new.ntfy.topic = ""
-            changed = cfgmod.diff(old, new)
-            self._commit(new)
-            return {"applied": [n for n in changed if not n.startswith(cfgmod.RESTART_PREFIXES)],
-                    "restart_required": self.restart_required(), "topic_cleared": cleared}
+            reservation = (self.monitor.reserve_admin_selector()
+                           if selector(old.camera) != selector(new.camera) else nullcontext())
+            with reservation:
+                sv, osv = new.server, old.server
+                if sv.api_host != osv.api_host and not cfgmod.bind_ok(sv.api_host):
+                    raise ValueError("invalid config value: server.api_host (address not on this machine)")
+                for key, host in (("api_port", sv.api_host), ("admin_port", "127.0.0.1")):
+                    if getattr(sv, key) != getattr(osv, key) and not cfgmod.port_ok(host, getattr(sv, key)):
+                        raise ValueError(f"invalid config value: server.{key} (port in use)")
+                # A changed push host may only receive a freshly supplied topic.
+                cleared = bool(new.ntfy.topic) and new.ntfy.topic == old.ntfy.topic and \
+                    urlsplit(new.ntfy.url).hostname != urlsplit(old.ntfy.url).hostname
+                if cleared:
+                    new.ntfy.topic = ""
+                changed = cfgmod.diff(old, new)
+                self._commit(new)
+                return {"applied": [n for n in changed if not n.startswith(cfgmod.RESTART_PREFIXES)],
+                        "restart_required": self.restart_required(), "topic_cleared": cleared}
 
 
 def _index(csrf: str) -> str:
@@ -130,14 +147,17 @@ def register(app: FastAPI, state: AdminState, csrf: str) -> None:
 
     @app.get("/admin/config")
     def get_config():
-        return {"config": state.public_config(), "restart_required": state.restart_required()}
+        with state.lock:
+            return {"config": state.public_config(), "restart_required": state.restart_required()}
 
     @app.put("/admin/config")
     async def put_config(request: Request):
         body = await _read_limited(request)
         try:
             data = json.loads(body)
-            return state.update(data)
+            return await run_in_threadpool(state.update, data)
+        except CameraBusy:
+            return JSONResponse({"detail": "camera switch in progress"}, status_code=409)
         except (ValueError, RecursionError) as e:  # JSONDecodeError is a ValueError
             msg = str(e) if str(e).startswith(("invalid config", "unknown config")) \
                 else "invalid JSON body"
@@ -151,9 +171,10 @@ def register(app: FastAPI, state: AdminState, csrf: str) -> None:
 
     @app.get("/admin/status")
     def status():
-        s = monitor.status()
-        sv = state.running.server
-        return {**s, "api_addr": f"{sv.api_host}:{sv.api_port}", "restart_required": state.restart_required()}
+        with state.lock:
+            s = monitor.status()
+            sv = state.running.server
+            return {**s, "api_addr": f"{sv.api_host}:{sv.api_port}", "restart_required": state.restart_required()}
 
     @app.post("/admin/arm")
     def arm(body: ArmBody):

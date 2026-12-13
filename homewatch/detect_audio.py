@@ -14,12 +14,20 @@ FRAME_BYTES = RATE * 30 // 1000 * 2  # 30 ms of mono int16
 class VoiceDetector:
     def __init__(self, cfg: AudioConfig | None = None, vad=None):
         self.cfg = cfg or AudioConfig()
+        self._vad_factory = None
         if vad is None:
             import webrtcvad  # lazy: only needed when audio is used
-            vad = webrtcvad.Vad(self.cfg.aggressiveness)
+            self._vad_factory = webrtcvad.Vad
+            vad = self._vad_factory(self.cfg.aggressiveness)
         self._vad = vad
         self._buf = bytearray()
         self._win = deque(maxlen=self.cfg.window_frames)
+
+    def reset(self):
+        if self._vad_factory is not None:
+            self._vad = self._vad_factory(self.cfg.aggressiveness)
+        self._buf.clear()
+        self._win.clear()
 
     def feed(self, pcm16: bytes) -> bool:
         """Feed 16 kHz mono int16 PCM of any length. True while voice is present.
@@ -46,8 +54,7 @@ class VoiceDetector:
 def make_voice_detector(cfg: AudioConfig) -> VoiceDetector | None:
     """VoiceDetector with real webrtcvad, or None (logged) when it is not installed."""
     try:
-        import webrtcvad
+        return VoiceDetector(cfg)
     except ImportError as e:
         log.warning("webrtcvad unavailable, voice detection off: %s", e)
         return None
-    return VoiceDetector(cfg, webrtcvad.Vad(cfg.aggressiveness))

@@ -42,6 +42,42 @@ Pair the emulator with `http://10.0.2.2:18790` and the same temporary token. The
 only to `127.0.0.1`, stores generated events in a temporary directory, and removes them on
 exit.
 
+### Switch cameras from the phone (v1.2)
+
+Update the PC server and Android app, then open **Camera** on the Home screen.
+Select **Auto**, **RealSense**, or a webcam index. Auto tries RealSense first and
+falls back to the configured webcam if RealSense cannot produce a frame. The PC
+saves a successful selection and uses it again at startup. Width, height, native FPS
+and detection FPS still come from the PC's running settings.
+
+Person and voice detection pause during the change. Arm state and any active lease
+continue to run, including lease expiry. A failed change normally restores the
+previous camera. If a driver hangs, video stops and the driver may need a server
+restart. Webcam detection is less reliable than depth detection. On USB 2.1, use
+the RealSense 640 × 480 at 6 FPS depth-and-color profile and restart the PC server
+after saving those settings.
+
+The synthetic server supports the same camera routes. Use
+`--camera-outcome success|failure|busy` and `--camera-delay SECONDS` to exercise the card.
+With the default delayed success, a second request during the first switch also
+exercises the busy response.
+
+#### Camera API
+
+Both routes use the phone API's Bearer authentication.
+
+| Endpoint | Behavior |
+| --- | --- |
+| `GET /api/camera` | Returns `choice`, `kind`, `instance_id`, and `options`. Each option has `choice` and `available`. RealSense availability means a device is present. Webcam shortcuts are untested, with `available: null`. The current choice is included even when its index is outside the shortcuts. |
+| `POST /api/camera` | Accepts `choice` (`auto`, `realsense`, or `webcam:0` through `webcam:64`) and a client-generated `request_id` (8–64 ASCII letters, digits, underscores, or hyphens). Returns status with HTTP 202 when the switch starts or HTTP 200 for a recorded terminal result or a healthy, already-saved selection. |
+| `GET /api/status` | Adds `camera_choice`, `learning`, and `camera_switch` with `request_id`, `state` (`idle`, `switching`, `done`, or `failed`), `target`, and `error`. Match the request and server instance IDs when checking a lost response. |
+
+HTTP 409 reports `busy` for another switch or `request_mismatch` when a retained ID
+is sent with another choice. HTTP 422 reports `invalid_request`. HTTP 429 reports
+`cooldown` with `retry_after_s` and a `Retry-After` header. Hardware switches start
+at least five seconds apart. The server retains the active and latest terminal
+IDs. A terminal failure reports `open_failed`, `no_frame`, `save_failed`, or `timeout`.
+
 ### Auto arm by location (v1.1)
 
 On Home, use **Set home here** while at home, choose a radius (100-1,000 m,
@@ -94,9 +130,9 @@ For a manual launch with logging, run `.venv\Scripts\python.exe -m homewatch --d
 
 `camera.detection_fps` caps video detection in software and defaults to 6 fps.
 `camera.fps` requests the camera's native rate. Set it to 6 for a RealSense profile
-that supports 6 fps. Camera settings take effect on restart.
+that supports 6 fps. Capture dimensions and rates take effect on restart.
 
-Capture queues up to two seconds of sampled frames (12 at the default rate).
+Each camera owner queues up to 12 sampled frames.
 The monitor processes them oldest first and checks audio between frames. If the
 queue fills, each new frame drops the oldest queued frame. Shutdown discards
 queued frames.

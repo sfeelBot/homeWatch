@@ -85,7 +85,7 @@ def test_capture_worker_bounds_call_rate_without_delaying_blocking_reads(
     starts, clock = [], Clock()
     frame = (None, BGR)
     result = frame if operation == "read" else True
-    source = SimpleNamespace(retrieve=lambda: frame)
+    source = SimpleNamespace(retrieve=lambda: frame, close=lambda: None)
     m = Monitor(Config(), EventStore(tmp_path), source, clock=clock)
 
     def capture():
@@ -99,8 +99,8 @@ def test_capture_worker_bounds_call_rate_without_delaying_blocking_reads(
         clock.t += timeout
 
     setattr(source, operation, capture)
-    monkeypatch.setattr(m._stop, "wait", wait)
-    m._capture()
+    monkeypatch.setattr(m._owner.stop, "wait", wait)
+    m._owner.run()
 
     elapsed = starts[-1] - starts[0]
     assert elapsed == pytest.approx(10 * max(capture_time, 1 / 240))
@@ -157,10 +157,11 @@ def test_audio_is_serviced_while_camera_read_blocks(tmp_path):
 
 @pytest.mark.parametrize("last, retained, with_audio", [
     (3, [1, 2, 3], False),
-    (6, [3, 4, 5, 6], True),
+    (14, list(range(3, 15)), True),
 ])
 def test_slow_detector_drains_retained_frames_in_order(tmp_path, last, retained, with_audio):
     started, unblock, captured, idle = (threading.Event() for _ in range(4))
+    mic_read = threading.Event()
     incoming = Queue()
     seen, audio, events, clock = [], [], [], Clock()
 
@@ -185,9 +186,17 @@ def test_slow_detector_drains_retained_frames_in_order(tmp_path, last, retained,
                 unblock.wait(3)
             return RgbResult(person=seen[-1] == retained[0])
 
-    def feed(_):
-        if seen:
-            audio.append(seen[-1])
+    class BufferedMic(Mic):
+        @property
+        def read_available(self):
+            return int(started.is_set() and not mic_read.is_set())
+
+        def read(self, n):
+            mic_read.set()
+            return super().read(n)
+
+    def feed(data):
+        audio.append(data)
         return False
 
     cfg = Config()
@@ -195,13 +204,14 @@ def test_slow_detector_drains_retained_frames_in_order(tmp_path, last, retained,
     store = EventStore(tmp_path)
     m = Monitor(cfg, store, Source(), rgb_det=Detector(), clock=clock, on_event=events.append,
                 voice=SimpleNamespace(feed=feed) if with_audio else None,
-                mic=Mic() if with_audio else None)
+                    mic=BufferedMic() if with_audio else None)
+    owner = m._owner
     waits = []
     wake_wait = m._wake.wait
 
     def wait(timeout):
         if started.is_set():
-            waits.append(len(m._pending))
+            waits.append(len(owner.frames))
             idle.set()
         return wake_wait(timeout)
 
@@ -213,46 +223,75 @@ def test_slow_detector_drains_retained_frames_in_order(tmp_path, last, retained,
         for i in range(1, last + 1):
             incoming.put(i)
         assert captured.wait(1)
+        if with_audio:
+            assert mic_read.wait(1)
         unblock.set()
         assert idle.wait(1)
     finally:
         unblock.set()
+        incoming.put(None)
         m.close()
     assert seen == [0, *retained]
     assert all(queued == 0 for queued in waits)
     if with_audio:
-        assert audio[:len(seen)] == seen
+        assert audio == [b"\0\0"]
     snapshot = store.snapshot_path(events[0]["id"]).read_bytes()
     assert snapshot == to_jpeg(None, np.full_like(BGR, retained[0]))
+
+
+def test_close_during_wake_clear_stops_idle_monitor(tmp_path, monkeypatch):
+    clearing, cleared = threading.Event(), threading.Event()
+    monitor = Monitor(Config(), EventStore(tmp_path))
+    clear = monitor._wake.clear
+
+    def clear_after_close_signals():
+        clearing.set()
+        monitor._wake.wait(3)
+        clear()
+        cleared.set()
+
+    monkeypatch.setattr(mon, "camera", SimpleNamespace(DEADLINE=0.2))
+    monkeypatch.setattr(monitor._wake, "clear", clear_after_close_signals)
+    monitor.start()
+    try:
+        assert clearing.wait(1)
+        monitor.close()
+        assert cleared.is_set()
+        assert not monitor._thread.is_alive()
+    finally:
+        monitor._wake.set()
+        monitor.close()
+        monitor._thread.join(1)
+        monitor.store.close()
 
 
 def test_close_with_full_queue_skips_backlog(tmp_path):
     started, release = threading.Event(), threading.Event()
     seen = []
 
-    def on_frame(_depth, frame):
+    def on_frame(_depth, frame, *, generation):
         seen.append(frame)
         started.set()
         release.wait(3)
 
-    m = Monitor(Config(), EventStore(tmp_path))
+    m = Monitor(Config(), EventStore(tmp_path), Src([(None, BGR)]))
+    frames = m._owner.frames
     m._on_frame = on_frame
-    m._pending.append((None, 0))
     m.start()
     closer = None
     try:
         assert started.wait(1)
-        for i in range(1, 2 * m.cfg.camera.detection_fps + 1):
-            m._pending.append((None, i))
-        assert len(m._pending) == 2 * m.cfg.camera.detection_fps
+        for i in range(13):
+            frames.append((None, i))
+        assert len(frames) == 12
         closer = threading.Thread(target=m.close)
         closer.start()
         assert m._stop.wait(1)
         release.set()
         closer.join(1)
         assert not closer.is_alive()
-        assert seen == [0]
-        assert not m._pending
+        assert len(seen) == 1 and seen[0] is BGR
+        assert not frames
     finally:
         release.set()
         if closer is None:
@@ -388,6 +427,9 @@ def test_no_camera_status_and_loop_survives(tmp_path):
     m = Monitor(Config(), EventStore(tmp_path))
     status = m.status()
     assert status.pop("instance_id")
+    assert status.pop("camera_choice") == "auto"
+    assert status.pop("camera_switch") == dict(request_id=None, target=None, state="idle", error=None)
+    assert not status.pop("learning")
     assert status == {"camera": None, "mic": None, "armed": True, "fps": 0.0, "api": "up",
                       "arm_rev": 0, "lease": None, "lease_start_operation_id": None}
     assert m.step() is False and m.live_jpeg() is None
@@ -527,30 +569,6 @@ def test_open_audio_honors_disabled_without_opening_mic(monkeypatch):
     assert mon.open_audio(cfg) == (None, None)
 
 
-def test_close_closes_source_before_join_to_unblock_read(tmp_path):
-    class BlockingSource:
-        def __init__(self):
-            self.reading = threading.Event()
-            self.released = threading.Event()
-            self.closed = False
-
-        def read(self):
-            self.reading.set()
-            self.released.wait(2)
-            return None
-
-        def close(self):
-            self.closed = True
-            self.released.set()
-
-    source = BlockingSource()
-    m = Monitor(Config(), EventStore(tmp_path), source=source)
-    m.start()
-    assert source.reading.wait(1)
-    m.close()
-    assert source.closed and not m._thread.is_alive()
-
-
 def test_close_discards_frame_returned_by_in_flight_read(tmp_path):
     class BlockingSource:
         def __init__(self):
@@ -597,7 +615,8 @@ def test_open_audio_honors_disabled_without_opening_mic(monkeypatch):
     assert mon.open_audio(cfg) == (None, None)
 
 
-def test_close_closes_source_before_join_to_unblock_read(tmp_path):
+def test_close_leaves_blocked_source_to_its_owner(tmp_path, monkeypatch):
+    monkeypatch.setattr(mon.camera, "DEADLINE", .05)
     class BlockingSource:
         def __init__(self):
             self.reading = threading.Event()
@@ -615,10 +634,16 @@ def test_close_closes_source_before_join_to_unblock_read(tmp_path):
 
     source = BlockingSource()
     m = Monitor(Config(), EventStore(tmp_path), source=source)
+    owner = m._owner
     m.start()
-    assert source.reading.wait(1)
-    m.close()
-    assert source.closed and not m._thread.is_alive()
+    try:
+        assert source.reading.wait(1)
+        m.close()
+        assert not source.closed and not m._thread.is_alive()
+    finally:
+        source.released.set()
+        owner.thread.join(1)
+    assert source.closed and not owner.thread.is_alive()
 
 
 def test_armed_property_is_safe_during_concurrent_access(tmp_path):

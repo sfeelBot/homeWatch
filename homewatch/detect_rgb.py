@@ -44,6 +44,9 @@ class RgbDetector:
         self._mog = cv2.createBackgroundSubtractorMOG2(history=self._history, detectShadows=True)
         self._shape = None
         self._seen = 0
+        self.reset_edges()
+
+    def reset_edges(self):
         self._streak = 0
         self._miss = 0
         self._person = False

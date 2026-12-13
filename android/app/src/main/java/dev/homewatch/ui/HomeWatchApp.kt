@@ -122,6 +122,7 @@ fun HomeWatchApp(
                 onAlertsEnabledChange,
                 controller::refreshStatus,
                 controller::retryLive,
+                controller::selectCamera,
                 controller::showHome,
                 controller::showEvents,
                 automation,
@@ -231,6 +232,7 @@ private fun HomeScreen(
     onAlertsEnabledChange: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onRetryLive: () -> Unit,
+    onCameraChoice: (String) -> Unit,
     onHome: () -> Unit,
     onEvents: () -> Unit,
     automation: @Composable () -> Unit,
@@ -253,6 +255,7 @@ private fun HomeScreen(
             item {
                 StatusSection(
                     state.status,
+                    state.cameraKind,
                     state.armBusy,
                     alertsEnabled,
                     notificationPermissionMissing,
@@ -268,6 +271,9 @@ private fun HomeScreen(
                 )
             }
             item { LiveView(state, onRetryLive) }
+            if (state.camera.info != null) {
+                item { CameraCard(state.camera, onCameraChoice) }
+            }
             item { automation() }
             state.message?.takeUnless { it == UiMessage.TOO_MANY_STREAMS }?.let { message ->
                 item { ErrorMessage(message, Modifier.padding(24.dp)) }
@@ -280,6 +286,7 @@ private fun HomeScreen(
 @Composable
 private fun StatusSection(
     status: Status?,
+    cameraKind: CameraMode?,
     armBusy: Boolean,
     alertsEnabled: Boolean,
     notificationPermissionMissing: Boolean,
@@ -332,7 +339,7 @@ private fun StatusSection(
     )
     ListItem(
         headlineContent = { Text(stringResource(R.string.camera)) },
-        supportingContent = { Text(cameraText(status?.camera)) },
+        supportingContent = { Text(cameraText(cameraKind)) },
     )
     ListItem(
         headlineContent = { Text(stringResource(R.string.microphone)) },

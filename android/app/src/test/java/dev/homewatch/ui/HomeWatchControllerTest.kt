@@ -162,7 +162,7 @@ class HomeWatchControllerTest {
         )
         controller.onStart()
         controller.refreshStatus()
-        worker.runNext()
+        worker.runLast() // Deliver the newest refresh and leave the older one in flight.
         assertEquals(AppScreen.PAIRING, controller.state.screen)
 
         controller.pair("http://127.0.0.1", "new")

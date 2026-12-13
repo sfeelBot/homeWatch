@@ -1,17 +1,22 @@
 package dev.homewatch.network
 
 import java.io.Closeable
+import java.io.IOException
+import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.BufferedSink
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 class ApiClient(
@@ -36,6 +41,63 @@ class ApiClient(
 
     fun status(): Status =
         executeJson(request("/api/status").get().build(), ApiJson::parseStatus)
+
+    fun camera(scope: CameraCallScope): CameraInfo =
+        executeCamera(scope, request("/api/camera").get().build(), ApiJson::parseCamera)
+
+    fun cameraStatus(scope: CameraCallScope): Status =
+        executeCamera(scope, request("/api/status").get().build(), ApiJson::parseStatus)
+
+    fun switchCamera(scope: CameraCallScope, choice: String, requestId: String): Status {
+        val json = JSONObject().put("choice", choice).put("request_id", requestId)
+        val body = object : RequestBody() {
+            private val encoded = json.toString().toRequestBody(JSON_MEDIA_TYPE)
+            override fun contentType() = encoded.contentType()
+            override fun contentLength() = encoded.contentLength()
+            override fun writeTo(sink: BufferedSink) = encoded.writeTo(sink)
+            override fun isOneShot() = true
+        }
+        return executeCamera(scope, request("/api/camera").post(body).build(), ApiJson::parseStatus)
+    }
+
+    private fun <T> executeCamera(scope: CameraCallScope, request: Request, parse: (JSONObject) -> T): T {
+        val call = armHttp.newCall(request)
+        val remaining = scope.remainingNanos()
+        if (remaining <= 0) throw InterruptedIOException("Camera deadline expired")
+        call.timeout()
+            .timeout(minOf(remaining, TimeUnit.SECONDS.toNanos(10)), TimeUnit.NANOSECONDS)
+            .deadline(remaining, TimeUnit.NANOSECONDS)
+        val authorized = scope.authorize(call)
+        if (!authorized) throw InterruptedIOException("Camera request cancelled")
+        try {
+            if (scope.remainingNanos() <= 0) throw InterruptedIOException("Camera deadline expired")
+            call.execute().use { response ->
+                if (!response.isSuccessful) {
+                    val retryAfter = if (response.code == 429) {
+                        response.header("Retry-After")?.toIntOrNull()?.takeIf { it > 0 }
+                            ?: retryAfterFromBody(response)
+                    } else null
+                    throw ApiException(response.code, "Camera request failed", retryAfterS = retryAfter)
+                }
+                try {
+                    return parse(JSONObject(response.body?.string().orEmpty()))
+                } catch (error: JSONException) {
+                    throw ApiException(response.code, "Invalid camera response", error)
+                }
+            }
+        } finally {
+            scope.finished(call)
+        }
+    }
+
+    private fun retryAfterFromBody(response: Response): Int? = try {
+        JSONObject(response.peekBody(1024).string()).opt("retry_after_s")
+            ?.toString()?.toIntOrNull()?.takeIf { it > 0 }
+    } catch (_: JSONException) {
+        null
+    } catch (_: IOException) {
+        null
+    }
 
     fun setArmed(armed: Boolean): Status =
         postArm("/api/arm", JSONObject().put("armed", armed), ApiJson::parseStatus)
@@ -145,7 +207,14 @@ class ApiException(
     val statusCode: Int,
     message: String,
     cause: Throwable? = null,
+    val retryAfterS: Int? = null,
 ) : Exception(message, cause)
+
+class CameraCallScope(
+    val remainingNanos: () -> Long,
+    val authorize: (Call) -> Boolean,
+    val finished: (Call) -> Unit,
+)
 
 class LiveStream internal constructor(
     private val response: Response,

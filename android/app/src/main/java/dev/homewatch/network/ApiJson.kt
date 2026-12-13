@@ -5,6 +5,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 enum class CameraMode { STARTING, DEPTH, RGB }
+enum class CameraSwitchState { IDLE, SWITCHING, DONE, FAILED }
 enum class MicMode { ON }
 enum class ApiState { UP, DOWN }
 enum class EventKind { PERSON, VOICE }
@@ -12,6 +13,9 @@ enum class EventSource { DEPTH, RGB, AUDIO }
 
 data class ArmBaseline(val instanceId: String, val rev: Long)
 data class Lease(val id: String, val expiresInS: Int, val operationId: String? = null)
+data class CameraOption(val choice: String, val available: Boolean?)
+data class CameraInfo(val choice: String, val kind: CameraMode?, val instanceId: String, val options: List<CameraOption>)
+data class CameraSwitch(val requestId: String?, val target: String?, val state: CameraSwitchState, val error: String?)
 
 data class Status(
     val camera: CameraMode?,
@@ -22,6 +26,10 @@ data class Status(
     val baseline: ArmBaseline? = null,
     val lease: Lease? = null,
     val leaseStartOperationId: String? = null,
+    val cameraChoice: String? = null,
+    val cameraSwitch: CameraSwitch? = null,
+    val learning: Boolean = false,
+    val instanceId: String? = baseline?.instanceId,
 )
 
 data class Event(
@@ -44,7 +52,24 @@ object ApiJson {
             ?.let { id -> json.optLong("arm_rev", -1).takeIf { it >= 0 }?.let { ArmBaseline(id, it) } },
         lease = json.optJSONObject("lease")?.let(::parseLease),
         leaseStartOperationId = json.optionalString("lease_start_operation_id"),
+        cameraChoice = json.optionalString("camera_choice"),
+        cameraSwitch = json.optJSONObject("camera_switch")?.let {
+            CameraSwitch(it.optionalString("request_id"), it.optionalString("target"),
+                it.requiredEnum("state", CameraSwitchState.entries), it.optionalString("error"))
+        },
+        learning = json.optBoolean("learning"),
+        instanceId = json.optionalString("instance_id"),
     )
+
+    fun parseCamera(json: JSONObject): CameraInfo {
+        val options = json.getJSONArray("options")
+        return CameraInfo(json.getString("choice"), json.nullableEnum("kind", CameraMode.entries),
+            json.getString("instance_id"), List(options.length()) {
+                val option = options.getJSONObject(it)
+                CameraOption(option.getString("choice"),
+                    if (option.isNull("available")) null else option.getBoolean("available"))
+            })
+    }
 
     fun parseLease(json: JSONObject): Lease =
         Lease(json.getString("lease_id"), json.getInt("expires_in_s"), json.optionalString("operation_id"))

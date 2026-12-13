@@ -1,5 +1,6 @@
 """API app (token-protected, for the phone) and admin app (localhost-only boundary stub)."""
 import asyncio
+import json
 import logging
 import re
 import secrets
@@ -15,7 +16,32 @@ from .monitor import ArmConflict
 
 _bearer = HTTPBearer(auto_error=False)
 BOUNDARY = "hwframe"
+CAMERA_CHOICE = re.compile(r"(?:auto|realsense|webcam:(?:[0-9]|[1-5][0-9]|6[0-4]))")
+CAMERA_REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}")
 log = logging.getLogger(__name__)
+
+
+class InvalidCameraRequest(Exception):
+    pass
+
+
+async def camera_request(request):
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 1024:
+            raise InvalidCameraRequest
+        body.extend(chunk)
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        raise InvalidCameraRequest from None
+    if not isinstance(data, dict) or data.keys() != {"choice", "request_id"}:
+        raise InvalidCameraRequest
+    choice, request_id = data["choice"], data["request_id"]
+    if (not isinstance(choice, str) or not CAMERA_CHOICE.fullmatch(choice)
+            or not isinstance(request_id, str) or not CAMERA_REQUEST_ID.fullmatch(request_id)):
+        raise InvalidCameraRequest
+    return choice, request_id
 
 
 class ConnectionLimit:
@@ -91,10 +117,16 @@ def _ok(token: str, given) -> bool:
 async def mjpeg_frames(monitor, fps, disconnected):
     """Yield multipart parts, encoding only while the client is connected, <= fps."""
     while not await disconnected():
-        jpeg = await asyncio.to_thread(monitor.live_jpeg)
+        stamped = getattr(monitor, "live_frame", None)
+        if stamped is None:
+            generation, jpeg = None, await asyncio.to_thread(monitor.live_jpeg)
+        else:
+            generation, jpeg = await asyncio.to_thread(stamped)
         if jpeg:
-            yield (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}"
-                   f"\r\n\r\n").encode() + jpeg + b"\r\n"
+            part = (f"--{BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpeg)}"
+                    f"\r\n\r\n").encode() + jpeg + b"\r\n"
+            if generation is None or monitor.can_yield_frame(generation):
+                yield part
         await asyncio.sleep(1.0 / fps)
 
 
@@ -116,7 +148,7 @@ class SlotResponse(StreamingResponse):
             self._limit.release()
 
 
-def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5) -> FastAPI:
+def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5, *, camera_admin=None) -> FastAPI:
     streams = ConnectionLimit(3)
 
     @asynccontextmanager
@@ -139,6 +171,22 @@ def make_api_app(token: str, monitor, store, hub: Hub, live_fps: int = 5) -> Fas
     @app.get("/api/status", dependencies=[Depends(auth)])
     def status():
         return monitor.status()
+
+    if camera_admin is not None:
+        @app.exception_handler(InvalidCameraRequest)
+        async def invalid_camera_request(_request, _error):
+            return JSONResponse({"error": "invalid_request"}, status_code=422)
+
+        @app.get("/api/camera", dependencies=[Depends(auth)])
+        def get_camera():
+            return monitor.camera_info()
+
+        @app.post("/api/camera", dependencies=[Depends(auth)])
+        async def post_camera(request: Request):
+            choice, request_id = await camera_request(request)
+            code, body = monitor.request_camera(camera_admin, choice, request_id)
+            headers = {"Retry-After": str(body["retry_after_s"])} if code == 429 else None
+            return JSONResponse(body, status_code=code, headers=headers)
 
     @app.get("/api/events", dependencies=[Depends(auth)])
     def events(limit: int = Query(50, ge=1, le=200),
@@ -229,7 +277,7 @@ ADMIN_HEADERS = {
 
 
 def make_admin_app(admin_port: int = 8791, config_path=None, monitor=None, store=None,
-                   token: str | None = None, running=None) -> FastAPI:
+                   token: str | None = None, running=None, *, state=None) -> FastAPI:
     """Without `monitor` only the boundary + /admin/health exist (used by boundary tests)."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     hosts = {f"localhost:{admin_port}", f"127.0.0.1:{admin_port}"}
@@ -263,7 +311,8 @@ def make_admin_app(admin_port: int = 8791, config_path=None, monitor=None, store
     def health():
         return {"ok": True}
 
-    if monitor is not None:
+    if state is not None or monitor is not None:
         from .admin import AdminState, register
-        register(app, AdminState(config_path, running, monitor, store, token), csrf)
+        register(app, state if state is not None else AdminState(config_path, running, monitor, store, token),
+                 csrf)
     return app

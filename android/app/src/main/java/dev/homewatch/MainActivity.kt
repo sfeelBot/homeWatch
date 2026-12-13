@@ -57,6 +57,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var controller: HomeWatchController
     private lateinit var worker: ExecutorService
     private lateinit var liveWorker: ExecutorService
+    private lateinit var cameraWorker: ExecutorService
     private var notificationPermissionMissing by mutableStateOf(false)
     private var startAlertsAfterPermission = false
     private val notificationPermission = registerForActivityResult(
@@ -73,12 +74,14 @@ class MainActivity : ComponentActivity() {
         val allowEmulator = applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
         worker = Executors.newFixedThreadPool(2)
         liveWorker = Executors.newSingleThreadExecutor()
+        cameraWorker = Executors.newSingleThreadExecutor()
         geofence = GeofenceManager.get(this)
         controller = HomeWatchController(
             credentialsStore = geofence.credentials,
             apiFactory = { serverUrl, token -> ApiHomeWatchApi(ApiClient(serverUrl, token)) },
             worker = worker,
             liveWorker = liveWorker,
+            cameraWorker = cameraWorker,
             ui = { command -> runOnUiThread(command) },
             allowEmulator = allowEmulator,
             onCredentialsReplaced = ::stopAlertService,
@@ -131,6 +134,7 @@ class MainActivity : ComponentActivity() {
         controller.close()
         worker.shutdownNow()
         liveWorker.shutdownNow()
+        cameraWorker.shutdownNow()
         super.onDestroy()
     }
 

@@ -75,6 +75,15 @@ def test_real_vad_silence_and_white_noise_not_voice():
     assert not d.feed(noise)
 
 
+def test_reset_clears_real_vad_speech_history():
+    config = AudioConfig(window_frames=6, ratio=0.6, min_rms=200, aggressiveness=1)
+    detector = VoiceDetector(config)
+    assert detector.feed(pcm(1, 5000) * 50)
+    detector.reset()
+    constant = np.full(480 * 6, 300, np.int16).tobytes()
+    assert not detector.feed(constant)
+
+
 def test_no_mic_returns_none(monkeypatch):
     monkeypatch.setattr(sources, "_input_devices", lambda: [])
     assert sources.open_mic() is None

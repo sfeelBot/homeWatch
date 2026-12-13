@@ -34,6 +34,9 @@ class DepthDetector:
         self._ready = False
         self._cand = None  # candidate depth for unknown (bg == 0) pixels
         self._cnt = None  # consecutive stable-valid frames of that candidate
+        self.reset_edges()
+
+    def reset_edges(self):
         self._streak = 0
         self._miss = 0
 

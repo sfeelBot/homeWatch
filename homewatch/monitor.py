@@ -1,25 +1,37 @@
 """Frame/audio loop: detectors -> rising edge + cooldown + armed -> event, snapshot, push."""
 import logging
 import math
-import uuid
 import threading
 import time
+import uuid
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import replace
 
 import cv2
 
+from . import camera
+from .camera import CameraOwner, choice_for, frame_size, select_choice, selector
 from .config import Config
 from .detect_audio import make_voice_detector
 from .detect_depth import DepthDetector
 from .detect_rgb import DEFAULT_HISTORY, RgbDetector
 from .notify import Notifier
-from .sources import open_mic
+from .sources import open_camera, open_mic
 
 log = logging.getLogger(__name__)
 STORE_RETRY_SECONDS = 5
 TIMING_REFERENCE_FPS = 30
-MIN_CAPTURE_INTERVAL = 1 / 240  # Allow the highest supported camera FPS.
+CAMERA_COOLDOWN = 5
+VOICE_HANDOFF_SUPPRESSION = 2.0
+MIC_POLL_SECONDS = 0.05
+
+
+class CameraTransition:
+    def __init__(self, request_id, target):
+        self.status = dict(request_id=request_id, target=target, state="switching", error=None)
+        self.ack = threading.Event()
+        self.result = None
 
 
 def _detector_timing(cfg, fps):
@@ -66,21 +78,40 @@ class ArmConflict(Exception):
     pass
 
 
+class CameraBusy(Exception):
+    pass
+
+
 class Monitor:
     def __init__(self, cfg: Config, store, source=None, voice=None, mic=None,
                  depth_det=None, rgb_det=None, notifier=None, on_event=None,
-                 clock=time.monotonic):
-        self.cfg, self.store, self._source = cfg, store, source
+                 clock=time.monotonic, camera_opener=None):
+        self.cfg, self.store = cfg, store
+        self._camera_opener = camera_opener if camera_opener is not None else open_camera
         self._voice, self._mic = voice, mic
+        self._mic_failed = False
+        self._mic_thread = None
+        self._audio = deque(maxlen=20)
+        self._last_mic_poll = float("-inf")
+        self._suppress_voice_until = float("-inf")
         self._detection_fps = cfg.camera.detection_fps
-        self._frame_period = 1 / self._detection_fps
-        self._next_frame = None
         depth_cfg, rgb_cfg = _detector_timing(cfg, self._detection_fps)
         self._depth = depth_det or DepthDetector(depth_cfg)
         self._rgb = rgb_det or RgbDetector(rgb_cfg, history=round(
             DEFAULT_HISTORY * self._detection_fps / TIMING_REFERENCE_FPS))
         self._notifier, self._on_event, self._clock = notifier, on_event, clock
         self._armed_lock = threading.Lock()
+        self._generation = 0
+        self._owner = (CameraOwner(cfg.camera, 0, self, source=source) if source is not None else None)
+        self._candidate = None
+        self._transition = None  # non-null while detection is gated
+        self._camera_terminal = dict(request_id=None, target=None, state="idle", error=None)
+        self._camera_started = float("-inf")
+        self._swap_thread = None
+        self.admin_selector_write = False
+        self._live_camera = cfg.camera
+        self._learning = False
+        self._started = False
         self._armed = cfg.alerts.armed
         self._arm_rev = 0
         self._instance_id = uuid.uuid4().hex
@@ -98,8 +129,6 @@ class Monitor:
         self._frames, self._fps, self._fps_t = 0, 0.0, clock()
         self._stop = threading.Event()
         self._wake = threading.Event()
-        self._pending = deque(maxlen=2 * self._detection_fps)
-        self._camera_thread = None
         self._relearn = threading.Event()
         self.api = "up"  # The CLI reports actual listener state.
         self._thread = None
@@ -111,12 +140,221 @@ class Monitor:
             return self._status_locked(now)
 
     def _status_locked(self, now):
-        camera = None if self._source is None else (self._kind or "starting")
-        return {"camera": camera, "mic": None if self._mic is None else "on",
+        kind = None if self._owner is None else (self._kind or "starting")
+        operation = self._transition.status if self._transition else self._camera_terminal
+        return {"camera": kind, "mic": None if self._mic is None or self._mic_failed else "on",
                 "armed": self._armed, "fps": round(self._fps, 1), "api": self.api,
                 "instance_id": self._instance_id, "arm_rev": self._arm_rev,
                 "lease": self._lease_locked(now),
-                "lease_start_operation_id": self._lease_start_operation_id}
+                "lease_start_operation_id": self._lease_start_operation_id,
+                "camera_choice": choice_for(self._live_camera), "camera_switch": dict(operation),
+                "learning": self._learning and self._owner is not None}
+
+    def camera_info(self):
+        with self._armed_lock:
+            choice = choice_for(self._live_camera)
+            kind = self._kind if self._owner is not None else None
+        shortcuts = ["auto", "realsense", *(f"webcam:{i}" for i in range(4))]
+        if choice not in shortcuts:
+            shortcuts.append(choice)
+        return dict(choice=choice, kind=kind, instance_id=self._instance_id,
+                    options=[dict(choice=item, available=self.realsense_available()
+                                  if item == "realsense" else None) for item in shortcuts])
+
+    realsense_available = staticmethod(camera.realsense_available)
+
+    @contextmanager
+    def reserve_admin_selector(self):
+        with self._armed_lock:
+            if self._transition is not None:
+                raise CameraBusy
+            self.admin_selector_write = True
+        try:
+            yield
+        finally:
+            with self._armed_lock:
+                self.admin_selector_write = False
+
+    def request_camera(self, admin, choice, request_id):
+        with self._armed_lock:
+            now = self._clock()
+            self._expire_locked(now)
+            active = self._transition
+            for record in (active.status if active else {}, self._camera_terminal):
+                if record.get("request_id") == request_id:
+                    if record["target"] != choice:
+                        return 409, {"error": "request_mismatch"}
+                    status = self._status_locked(now)
+                    status["camera_switch"] = dict(record)
+                    return (202 if record["state"] == "switching" else 200), status
+            if active or self.admin_selector_write or self._stop.is_set():
+                return 409, {"error": "busy"}
+            config = select_choice(admin.running.camera, choice)
+            owner = self._owner
+            if (owner is not None and owner.thread.is_alive() and not owner.stop.is_set()
+                    and now - owner.last_frame <= 5
+                    and selector(config) == selector(self._live_camera)
+                    and selector(config) == selector(admin.saved.camera)):
+                self._camera_terminal = dict(request_id=request_id, target=choice, state="done", error=None)
+                return 200, self._status_locked(now)
+            elapsed = now - self._camera_started
+            if elapsed < CAMERA_COOLDOWN:
+                remaining = math.ceil(CAMERA_COOLDOWN - elapsed)
+                return 429, {"error": "cooldown", "retry_after_s": remaining}
+            transition = self._transition = CameraTransition(request_id, choice)
+            self._camera_started = now
+            self._swap_thread = threading.Thread(target=self._switch_camera,
+                                                 args=(transition, admin, config),
+                                                 name="camera-switch", daemon=True)
+            self._swap_thread.start()
+            self._wake.set()
+            return 202, self._status_locked(now)
+
+    def _current_locked(self, transition):
+        return not self._stop.is_set() and self._transition is transition
+
+    def _open_owner(self, config, transition=None, *, retry=False):
+        modes = ("realsense", "webcam") if config.mode == "auto" else (config.mode,)
+        for attempt in range(2 if retry else 1):
+            if attempt and self._stop.wait(camera.RETRY_DELAY):
+                return None, "timeout"
+            for mode in modes:
+                with self._armed_lock:
+                    if not self._current_locked(transition):
+                        return None, "timeout"
+                    owner = self._candidate = CameraOwner(replace(config, mode=mode), self._generation,
+                                                           self, opener=self._camera_opener)
+                    owner.thread.start()
+                if not owner.ready.wait(camera.DEADLINE):
+                    with self._armed_lock:
+                        owner.stop.set()
+                        if self._current_locked(transition):
+                            self._generation += 1
+                    return None, "timeout"
+                if self._stop.is_set():
+                    return None, "timeout"
+                if owner.error is None:
+                    return owner, None
+                error = owner.error
+        return None, error
+
+    def _switch_camera(self, transition, admin, config):
+        try:
+            self._perform_switch(transition, admin, config)
+        except Exception:
+            log.error("camera transition failed unexpectedly")
+            with self._armed_lock:
+                if self._current_locked(transition):
+                    if self._candidate is not None:
+                        self._candidate.stop.set()
+                    self._finish_locked(transition, self._owner, "open_failed", preserve=True)
+
+    def _perform_switch(self, transition, admin, config):
+        acknowledged = transition.ack.wait(camera.DEADLINE)
+        with self._armed_lock:
+            if not self._current_locked(transition):
+                return
+            old = self._owner
+            if not acknowledged:
+                self._finish_locked(transition, old, "timeout", preserve=True, learning=self._learning)
+                transition.status = transition.result[1]  # visible before the slow loop returns
+                return
+            self._owner = None
+            self._generation += 1
+            if old is not None:
+                old.stop.set()
+            old_size = frame_size(self._latest) if self._latest is not None else None
+            old_learning = self._learning
+        if old is not None and old.thread.ident is not None:
+            old.thread.join(camera.DEADLINE)
+            if old.thread.is_alive():
+                with self._armed_lock:
+                    self._finish_locked(transition, None, "timeout")
+                return
+
+        owner, error = self._open_owner(config, transition, retry=True)
+        if owner is not None:
+            try:
+                with admin.lock:
+                    with self._armed_lock:
+                        if not self._current_locked(transition):
+                            return
+                    admin.save_camera(config)
+                    with self._armed_lock:
+                        self._live_camera = admin.running.camera
+                        self.cfg = replace(self.cfg, camera=replace(
+                            self.cfg.camera, mode=config.mode, webcam_index=config.webcam_index))
+                        self._finish_locked(transition, owner, None)
+                return
+            except Exception:
+                error = "save_failed"
+                with self._armed_lock:
+                    owner.stop.set()
+                    if self._current_locked(transition):
+                        self._generation += 1
+                owner.thread.join(camera.DEADLINE)
+                if owner.thread.is_alive():
+                    with self._armed_lock:
+                        self._finish_locked(transition, None, "timeout")
+                    return
+
+        if old is not None and error != "timeout":
+            owner, rollback_error = self._open_owner(old.cfg, transition, retry=True)
+            if rollback_error == "timeout":
+                error = "timeout"
+        with self._armed_lock:
+            preserve = owner is not None and owner.resolved == old.resolved and owner.size == old_size
+            self._finish_locked(transition, owner, error, preserve=preserve, learning=old_learning)
+
+    def _finish_locked(self, transition, owner, error, *, preserve=False, learning=False):
+        if self._current_locked(transition):
+            status = dict(transition.status, state="failed" if error else "done", error=error)
+            transition.result = (owner, status, preserve, learning)
+            self._wake.set()
+
+    def _camera_boundary(self):
+        with self._armed_lock:
+            self._expire_locked(self._clock())
+            transition = self._transition
+            if transition is None:
+                return False
+            transition.ack.set()
+            result = transition.result
+        if result is None:
+            return True
+        owner, status, preserve, learning = result
+        if self._voice is not None:
+            self._voice.reset()
+        if not preserve:
+            self._depth.reset()
+            self._rgb.reset()
+        elif owner is not self._owner:
+            self._depth.reset_edges()
+            self._rgb.reset_edges()
+        with self._armed_lock:
+            if self._current_locked(transition):
+                self._reopen_camera_locked(owner, status, preserve, learning)
+        return True
+
+    def _reopen_camera_locked(self, owner, status, preserve, learning):
+        if owner is not None:
+            owner.frames.clear()
+            if owner is self._owner:  # ack timed out: invalidate JPEGs while retaining the owner
+                self._generation += 1
+                owner.generation = self._generation
+        self._owner, self._candidate = owner, None
+        self._latest, self._jpeg_cache = None, (None, None)
+        if owner is None:
+            self._kind = None
+        elif owner.size is not None:
+            self._kind = "depth" if owner.size[0] is not None else "rgb"
+        self._frames, self._fps, self._fps_t = 0, 0.0, self._clock()
+        self._suppress_voice_until = self._fps_t + VOICE_HANDOFF_SUPPRESSION
+        self._audio.clear()
+        self._learning = owner is not None and (learning if preserve else True)
+        self._reset_edges_locked()
+        self._camera_terminal = status
+        self._transition = None
 
     def _lease_locked(self, now):
         if self._lease_deadline is None:
@@ -211,79 +449,101 @@ class Monitor:
             self._write_arm_locked(bool(value))
 
     def live_jpeg(self):
-        """Encode the most recently processed frame on demand."""
-        latest = self._latest
-        if latest is None:
-            return None
-        cached_frame, jpeg = self._jpeg_cache
+        return self.live_frame()[1]
+
+    def live_frame(self, *, admitted_event=False):
+        """Return a stamped JPEG so streaming can reject it after an async handoff."""
+        with self._armed_lock:
+            generation, latest = self._generation, self._latest
+            if latest is None or not admitted_event and not self._can_yield_locked(generation):
+                return generation, None
+            cached_frame, jpeg = self._jpeg_cache
         if jpeg is None or cached_frame is not latest:
             jpeg = to_jpeg(*latest, self.cfg.depth.max_mm)
-            self._jpeg_cache = (latest, jpeg)
-        return jpeg
+            with self._armed_lock:
+                if not admitted_event and not self._can_yield_locked(generation):
+                    return generation, None
+                if self._latest is latest:
+                    self._jpeg_cache = (latest, jpeg)
+        return generation, jpeg
 
-    def step(self) -> bool:
-        """Process the oldest queued frame and any available audio."""
-        if self._source is not None and self._camera_thread is None:
-            self._capture_step()
-        if self._stop.is_set():
-            return False
-        did = False
-        if self._pending:
-            self._on_frame(*self._pending.popleft())
-            did = True
-        if self._mic is not None and self._voice is not None:
+    def _can_yield_locked(self, generation):
+        return (self._generation == generation and self._transition is None
+                and not self._stop.is_set())
+
+    def can_yield_frame(self, generation):
+        with self._armed_lock:
+            return self._can_yield_locked(generation)
+
+    def _read_audio(self):
+        if self._mic is None or self._mic_failed:
+            return None
+        try:
+            # This snapshot and read drain all samples available at the snapshot.
+            # Only the next batch can be treated as captured after this poll began.
+            captured_after = self._last_mic_poll
+            self._last_mic_poll = self._clock()
             n = self._mic.read_available
             if n:
                 data, _ = self._mic.read(n)
-                self._edge("voice", "audio", self._voice.feed(bytes(data)), {})
+                return captured_after, bytes(data)
+        except Exception:
+            with self._armed_lock:
+                self._mic_failed = True
+            log.warning("audio off (microphone read failed)")
+        return None
+
+    def _run_mic(self):
+        try:
+            while not self._stop.is_set() and not self._mic_failed:
+                chunk = self._read_audio()
+                if chunk is not None:
+                    with self._armed_lock:
+                        if (self._transition is None and not self._stop.is_set()
+                                and chunk[0] >= self._suppress_voice_until):
+                            self._audio.append(chunk)
+                            self._wake.set()
+                self._stop.wait(MIC_POLL_SECONDS)
+            self._stop.wait()
+        finally:
+            self._close_mic()
+
+    def step(self) -> bool:
+        """Process the oldest queued frame and any available audio."""
+        if self._stop.is_set() or self._camera_boundary():
+            return False
+        owner = self._owner
+        if owner is not None and not self._started:
+            owner._capture_step()
+        did = False
+        with self._armed_lock:
+            frame = owner.frames.popleft() if owner is not None and owner.frames else None
+        if frame is not None:
+            self._on_frame(*frame, generation=owner.generation)
+            did = True
+        if self._voice is not None:
+            chunk = self._read_audio() if not self._started else None
+            with self._armed_lock:
+                if self._audio:
+                    chunk = self._audio.popleft()
+                gated = self._transition is not None or self._stop.is_set()
+            if chunk is not None:
+                captured_after, data = chunk
+                if not gated and captured_after >= self._suppress_voice_until:
+                    self._edge("voice", "audio", self._voice.feed(data), {})
                 did = True
         return did
 
-    def _capture_step(self):
-        grab = getattr(self._source, "grab", None)
-        frame = None
-        if grab is not None:
-            if not grab():
-                return False
-        else:
-            frame = self._source.read()
-            if frame is None:
-                return False
-        if self._stop.is_set():
-            return False
-        now = self._clock()
-        period = self._frame_period
-        # Allow a little arrival jitter at native 6 fps while keeping the long-run cap.
-        due = self._next_frame
-        if due is not None and now + min(0.005, period / 20) < due:
-            return True
-        if grab is not None:
-            frame = self._source.retrieve()
-            if frame is None:
-                return False
-        # Keep phase through ordinary capture jitter and discard missed time slots.
-        self._next_frame = (now + period if due is None or now >= due + period
-                            else max(due + period, now + 0.8 * period))
-        if not self._stop.is_set():
-            self._pending.append(frame)
-            self._wake.set()
-        return True
-
-    def _capture(self):
-        while not self._stop.is_set():
-            started = self._clock()
-            try:
-                if not self._capture_step():
-                    self._stop.wait(0.05)
-                    continue
-                remaining = MIN_CAPTURE_INTERVAL - (self._clock() - started)
-                if remaining > 0:
-                    self._stop.wait(remaining)
-            except Exception:
-                log.exception("camera step failed")
-                self._stop.wait(1.0)
-
-    def _on_frame(self, depth, bgr):
+    def _on_frame(self, depth, bgr, *, generation=None):
+        with self._armed_lock:
+            if not self._can_yield_locked(self._generation if generation is None else generation):
+                return
+            self._latest = (depth, bgr)
+            self._kind = "depth" if depth is not None else "rgb"
+            now = self._clock()
+            self._frames += 1
+            if now - self._fps_t >= 1.0:
+                self._fps, self._frames, self._fps_t = self._frames / (now - self._fps_t), 0, now
         if self._relearn.is_set():
             self._relearn.clear()
             self._depth.reset()
@@ -291,24 +551,22 @@ class Monitor:
             with self._armed_lock:
                 self._reset_edges_locked()
             log.info("background relearn requested")
-        self._latest = (depth, bgr)
-        now = self._clock()
-        self._frames += 1
-        if now - self._fps_t >= 1.0:
-            self._fps, self._frames, self._fps_t = self._frames / (now - self._fps_t), 0, now
         if depth is not None:
-            self._kind = "depth"
             r = self._depth.update(depth)
+            self._learning = r.learning
             self._edge("person", "depth", r.person, {"area": r.area, "distance_mm": r.distance_mm})
         elif bgr is not None:
-            self._kind = "rgb"
             r = self._rgb.update(bgr)
+            self._learning = r.learning
             self._edge("person", "rgb", r.person, {"area_frac": round(r.area_frac, 4)})
-
     def _edge(self, kind, source, active, detail):
         with self._armed_lock:
             now = self._clock()
             self._expire_locked(now)
+            if self._transition or self._stop.is_set():
+                return
+            if kind == "voice" and now < self._suppress_voice_until:
+                return
             rising = active and not self._prev.get(kind, False)
             self._prev[kind] = active
             if not rising or not self._armed:
@@ -319,7 +577,7 @@ class Monitor:
                 self._prev[kind] = False
                 return
             edge_reset = self._edge_reset
-        jpeg = self.live_jpeg()
+        jpeg = self.live_frame(admitted_event=True)[1]
         try:
             ev = self.store.add(kind, source, detail, jpeg, keep=self.cfg.alerts.snapshot_keep)
         except Exception as e:  # noqa: BLE001 - any failed write must leave the detection retryable.
@@ -338,45 +596,78 @@ class Monitor:
             self._notifier.notify(f"homeWatch: {kind}", f"{kind} detected ({source})")
 
     def _run(self):
-        audio_poll = 0.05 if self._mic is not None else None
         while not self._stop.is_set():
             self._wake.clear()
-            poll = audio_poll
+            poll = None
             try:
                 self.step()
             except Exception:
                 log.exception("monitor step failed")
                 poll = 1.0
-            if not self._stop.is_set() and not self._pending:
-                with self._armed_lock:
-                    now = self._clock()
-                    self._expire_locked(now)
-                    if self._lease_deadline is not None:
-                        lease_wait = self._lease_deadline - now
-                        poll = lease_wait if poll is None else min(poll, lease_wait)
-                self._wake.wait(poll)
+            with self._armed_lock:
+                owner = self._owner
+                if self._transition is None and (self._audio or (owner is not None and owner.frames)):
+                    continue
+                now = self._clock()
+                self._expire_locked(now)
+                if self._lease_deadline is not None:
+                    lease_wait = self._lease_deadline - now
+                    poll = lease_wait if poll is None else min(poll, lease_wait)
+            if self._stop.is_set():
+                break
+            self._wake.wait(poll)
 
-    def start(self):
-        if self._source is not None:
-            self._camera_thread = threading.Thread(target=self._capture, name="camera", daemon=True)
-            self._camera_thread.start()
-        self._thread = threading.Thread(target=self._run, name="monitor", daemon=True)
-        self._thread.start()
+    def start(self, *, open_configured=False):
+        self._started = True
+        if open_configured:
+            owner, error = self._open_owner(self._live_camera)
+            with self._armed_lock:
+                if not self._stop.is_set():
+                    self._owner = owner
+                    self._candidate = None
+                    self._learning = owner is not None
+            if error:
+                log.info("no camera, running without video (%s)", error)
+        with self._armed_lock:
+            if self._stop.is_set():
+                return
+            if self._owner is not None and self._owner.thread.ident is None:
+                self._owner.thread.start()
+            if self._mic is not None:
+                self._mic_thread = threading.Thread(target=self._run_mic, name="microphone", daemon=True)
+                self._mic_thread.start()
+            self._thread = threading.Thread(target=self._run, name="monitor", daemon=True)
+            self._thread.start()
 
     def close(self):
-        self._stop.set()
-        self._wake.set()
-        if self._source is not None:
-            try:
-                self._source.close()
-            except Exception:
-                log.exception("camera close failed")
-        for thread in (self._camera_thread, self._thread):
+        with self._armed_lock:
+            if self._stop.is_set():
+                return
+            self._stop.set()
+            self._generation += 1
+            if self._transition is not None:
+                self._transition.ack.set()
+                self._transition = None
+            owners = (self._owner, self._candidate)
+            self._owner = self._candidate = None
+            for owner in owners:
+                if owner is not None:
+                    owner.stop.set()
+                    owner.ready.set()
+                    owner.frames.clear()
+            self._wake.set()
+        deadline = time.monotonic() + camera.DEADLINE
+        threads = (self._swap_thread, self._thread, self._mic_thread,
+                   *(o.thread for o in owners if o is not None))
+        for thread in threads:
             if thread is not None and thread.ident is not None:
-                thread.join(timeout=5)
+                thread.join(max(0, deadline - time.monotonic()))
                 if thread.is_alive():
                     log.error("%s thread did not stop", thread.name)
-        self._pending.clear()
+        if self._mic_thread is None:
+            self._close_mic()
+
+    def _close_mic(self):
         if self._mic is not None:
             try:
                 self._mic.stop()

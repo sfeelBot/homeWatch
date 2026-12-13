@@ -7,6 +7,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import dev.homewatch.network.ApiClient
 import dev.homewatch.network.ApiException
+import dev.homewatch.network.CameraCallScope
+import dev.homewatch.network.CameraInfo
+import dev.homewatch.network.CameraMode
+import dev.homewatch.network.CameraOption
+import dev.homewatch.network.CameraSwitchState
 import dev.homewatch.network.Event
 import dev.homewatch.network.LiveStream
 import dev.homewatch.network.ServerUrl
@@ -15,6 +20,8 @@ import java.io.Closeable
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import okhttp3.Call
 
 const val EVENT_PAGE_SIZE = 30
 
@@ -54,12 +61,22 @@ interface HomeWatchApi {
     fun openLive(): LiveFrames
 }
 
-class ApiHomeWatchApi(private val client: ApiClient) : HomeWatchApi {
+interface CameraApi {
+    fun camera(scope: CameraCallScope): CameraInfo
+    fun cameraStatus(scope: CameraCallScope): Status
+    fun switchCamera(scope: CameraCallScope, choice: String, requestId: String): Status
+}
+
+class ApiHomeWatchApi(private val client: ApiClient) : HomeWatchApi, CameraApi {
     override fun status(): Status = client.status()
     override fun setArmed(armed: Boolean): Status = client.setArmed(armed)
     override fun events(limit: Int, before: Long?): List<Event> = client.events(limit, before)
     override fun snapshot(eventId: Long): ByteArray = client.snapshot(eventId)
     override fun openLive(): LiveFrames = ClientLiveFrames(client.openLive())
+    override fun camera(scope: CameraCallScope) = client.camera(scope)
+    override fun cameraStatus(scope: CameraCallScope) = client.cameraStatus(scope)
+    override fun switchCamera(scope: CameraCallScope, choice: String, requestId: String) =
+        client.switchCamera(scope, choice, requestId)
 }
 
 private class ClientLiveFrames(private val stream: LiveStream) : LiveFrames {
@@ -82,6 +99,32 @@ data class HomeWatchState(
     val liveFrame: Bitmap? = null,
     val liveLoading: Boolean = false,
     val message: UiMessage? = null,
+    val camera: CameraPanel = CameraPanel(),
+) {
+    val cameraKind: CameraMode?
+        get() = if (camera.info != null) camera.info.kind else status?.camera
+}
+
+enum class CameraMessage {
+    SWITCHING, STILL_SWITCHING, UNCONFIRMED, BUSY, RESTARTED, COOLDOWN,
+    OPEN_FAILED, NO_FRAME, SAVE_FAILED, TIMEOUT, REQUEST_FAILED,
+}
+
+data class CameraPanel(
+    val info: CameraInfo? = null,
+    val working: Boolean = false,
+    val switching: Boolean = false,
+    val message: CameraMessage? = null,
+    val retryAfterS: Int? = null,
+    val learning: Boolean = false,
+)
+
+private data class CameraRequest(val id: String, val choice: String, val instance: String)
+private class CameraJob(
+    val lifecycle: Long,
+    val pairing: Long,
+    val request: CameraRequest?,
+    val deadline: Long,
 )
 
 fun messageFor(error: Throwable): UiMessage = when {
@@ -106,6 +149,10 @@ class HomeWatchController(
     private val imageDecoder: (ByteArray) -> Bitmap? = { bytes ->
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
     },
+    private val cameraWorker: Executor = worker,
+    private val cameraClock: () -> Long = System::nanoTime,
+    private val cameraPollPause: () -> Unit = { Thread.sleep(500) },
+    private val cameraDeadlineNanos: Long = TimeUnit.SECONDS.toNanos(30),
 ) {
     private var pairingId: String? = null
     private var api: HomeWatchApi? = credentialsStore.load()?.let { saved ->
@@ -122,6 +169,15 @@ class HomeWatchController(
 
     @Volatile
     private var liveStream: LiveFrames? = null
+    private val cameraLock = Any()
+    private var cameraLifecycle = 0L
+    private var cameraPairing = 0L
+    private var cameraVersion = 0L
+    private var statusRefreshSequence = 0L
+    private var cameraJob: CameraJob? = null
+    private var cameraCalls = mutableSetOf<Call>()
+    private var pendingCamera: CameraRequest? = null
+    private var lastCameraSwitchState: CameraSwitchState? = null
 
     var state by mutableStateOf(
         HomeWatchState(screen = if (api == null) AppScreen.PAIRING else AppScreen.HOME),
@@ -139,7 +195,8 @@ class HomeWatchController(
             state = state.copy(message = UiMessage.INVALID_URL)
             return
         }
-        state = state.copy(pairingBusy = true, message = null)
+        invalidateCamera(pairingChanged = true)
+        state = state.copy(pairingBusy = true, message = null, camera = CameraPanel())
         worker.execute {
             val candidate = SavedConnection(serverUrl, token)
             val candidateApi = apiFactory(serverUrl) { candidate.token }
@@ -147,11 +204,15 @@ class HomeWatchController(
                 val status = candidateApi.status()
                 credentialsStore.save(candidate)
                 ui.execute {
+                    invalidateCamera(pairingChanged = true)
                     onCredentialsReplaced()
                     api = candidateApi
                     pairingId = candidate.pairingId
                     state = HomeWatchState(screen = AppScreen.HOME, status = status)
-                    if (visible) startLive()
+                    if (visible) {
+                        loadCamera()
+                        startLive()
+                    }
                 }
             } catch (error: Exception) {
                 ui.execute {
@@ -161,18 +222,37 @@ class HomeWatchController(
         }
     }
 
-    fun refreshStatus() {
+    fun refreshStatus() = refreshStatus(reloadOptions = true)
+
+    private fun refreshStatus(reloadOptions: Boolean) {
         val currentApi = api ?: return
+        val (sequence, cameraStamp) = synchronized(cameraLock) {
+            ++statusRefreshSequence to cameraVersion.takeIf { cameraJob == null }
+        }
         state = state.copy(statusLoading = true, message = null)
         worker.execute {
             try {
                 val status = currentApi.status()
                 ui.execute {
-                    if (api === currentApi) state = state.copy(status = status, statusLoading = false)
+                    if (api === currentApi &&
+                        synchronized(cameraLock) { statusRefreshSequence == sequence }) {
+                        state = state.copy(status = status, statusLoading = false)
+                        if (visible && !state.pairingBusy && cameraStamp != null &&
+                            synchronized(cameraLock) { cameraVersion == cameraStamp }) {
+                            val reload = reconcileCamera(status)
+                            if (reload || (reloadOptions && state.camera.info != null) ||
+                                (state.camera.info == null && status.cameraChoice != null)) {
+                                loadCamera()
+                            }
+                        }
+                    }
                 }
             } catch (error: Exception) {
                 ui.execute {
-                    if (api === currentApi) handleRequestError(error) { copy(statusLoading = false) }
+                    if (api === currentApi &&
+                        synchronized(cameraLock) { statusRefreshSequence == sequence }) {
+                        handleRequestError(error) { copy(statusLoading = false) }
+                    }
                 }
             }
         }
@@ -206,8 +286,11 @@ class HomeWatchController(
     fun showHome() {
         snapshotGeneration += 1
         state = state.copy(screen = AppScreen.HOME, selectedEvent = null, snapshot = null, message = null)
-        refreshStatus()
-        if (visible) startLive()
+        refreshStatus(reloadOptions = false)
+        if (visible) {
+            if (state.camera.info == null) loadCamera()
+            startLive()
+        }
     }
 
     fun showEvents() {
@@ -288,20 +371,210 @@ class HomeWatchController(
     }
 
     fun onAutomationResult() {
-        if (visible && state.screen == AppScreen.HOME && !state.armBusy) refreshStatus()
+        if (visible && state.screen == AppScreen.HOME && !state.armBusy) {
+            refreshStatus(reloadOptions = false)
+        }
     }
 
     fun onStart() {
+        invalidateCamera()
         visible = true
         if (state.screen == AppScreen.HOME) {
-            refreshStatus()
+            refreshStatus(reloadOptions = false)
+            loadCamera()
             startLive()
         }
     }
 
     fun onStop() {
         visible = false
+        invalidateCamera()
         stopLive()
+    }
+
+    private fun invalidateCamera(pairingChanged: Boolean = false) {
+        val calls = synchronized(cameraLock) {
+            cameraLifecycle += 1
+            if (pairingChanged) cameraPairing += 1
+            cameraVersion += 1
+            cameraJob = null
+            cameraCalls.also { cameraCalls = mutableSetOf() }
+        }
+        calls.forEach(Call::cancel)
+        if (pairingChanged) pendingCamera = null
+        lastCameraSwitchState = null
+        state = state.copy(camera = state.camera.copy(working = false))
+    }
+
+    fun selectCamera(choice: String) {
+        val panel = state.camera
+        val info = panel.info ?: return
+        if (!visible || panel.working || panel.switching ||
+            info.options.none { it.choice == choice && it.available != false }) return
+        val request = CameraRequest(UUID.randomUUID().toString(), choice, info.instanceId)
+        startCameraJob(request, send = true)
+    }
+
+    private fun loadCamera() = startCameraJob(pendingCamera, send = false)
+
+    private fun currentCameraJob(job: CameraJob): Boolean =
+        cameraLifecycle == job.lifecycle && cameraPairing == job.pairing &&
+            cameraJob === job && cameraJob?.request?.id == job.request?.id
+
+    private fun startCameraJob(request: CameraRequest?, send: Boolean) {
+        val transport = api as? CameraApi ?: return
+        val job = synchronized(cameraLock) {
+            if (cameraJob != null || !visible) return
+            cameraVersion += 1
+            CameraJob(cameraLifecycle, cameraPairing, request, cameraClock() + cameraDeadlineNanos)
+                .also { cameraJob = it }
+        }
+        if (send) pendingCamera = request
+        state = state.copy(camera = state.camera.copy(
+            working = true,
+            message = if (send) CameraMessage.SWITCHING else state.camera.message,
+            retryAfterS = if (send) null else state.camera.retryAfterS,
+        ))
+        val scope = CameraCallScope(
+            remainingNanos = { job.deadline - cameraClock() },
+            authorize = { call ->
+                synchronized(cameraLock) {
+                    currentCameraJob(job) && cameraClock() < job.deadline && cameraCalls.add(call)
+                }
+            },
+            finished = { call -> synchronized(cameraLock) { cameraCalls.remove(call) } },
+        )
+        cameraWorker.execute {
+            var info: CameraInfo? = null
+            var observed: Status? = null
+            var failure: Exception? = null
+            var rejected = false
+            try {
+                if (!send) info = transport.camera(scope)
+                observed = if (send && request != null) {
+                    try {
+                        transport.switchCamera(scope, request.choice, request.id)
+                    } catch (error: Exception) {
+                        if (error is ApiException && error.statusCode in setOf(401, 404, 422, 429)) throw error
+                        rejected = (error as? ApiException)?.statusCode == 409
+                        transport.cameraStatus(scope)
+                    }
+                } else transport.cameraStatus(scope)
+                while (request != null && observed?.instanceId == request.instance &&
+                    observed.cameraSwitch?.requestId == request.id &&
+                    observed.cameraSwitch.state == CameraSwitchState.SWITCHING &&
+                    scope.remainingNanos() > 0 && synchronized(cameraLock) { currentCameraJob(job) }) {
+                    cameraPollPause()
+                    if (scope.remainingNanos() > 0) observed = transport.cameraStatus(scope)
+                }
+            } catch (error: Exception) {
+                failure = error
+            }
+            ui.execute {
+                synchronized(cameraLock) {
+                    if (!currentCameraJob(job)) return@execute
+                    cameraJob = null
+                    cameraVersion += 1
+                }
+                finishCameraJob(info, observed, failure, scope.remainingNanos() <= 0, rejected)
+            }
+        }
+    }
+
+    private fun finishCameraJob(
+        info: CameraInfo?, status: Status?, error: Exception?, expired: Boolean, rejected: Boolean,
+    ) {
+        val http = error as? ApiException
+        val previousKind = state.camera.info?.kind
+        var panel = state.camera.copy(working = false, info = info ?: state.camera.info)
+        if (http?.statusCode == 401) {
+            handleRequestError(http) { this }
+            return
+        }
+        if (http?.statusCode == 404) {
+            pendingCamera = null
+            state = state.copy(camera = CameraPanel())
+            return
+        }
+        if (http?.statusCode == 429 || http?.statusCode == 422) {
+            pendingCamera = null
+            panel = if (http.statusCode == 429) {
+                panel.copy(message = CameraMessage.COOLDOWN, retryAfterS = http.retryAfterS)
+            } else panel.copy(message = CameraMessage.REQUEST_FAILED)
+        } else if (error != null && pendingCamera == null && panel.info != null) {
+            panel = panel.copy(message = CameraMessage.REQUEST_FAILED)
+        }
+        state = state.copy(camera = panel)
+        if (status != null && reconcileCamera(status, rejected, previousKind)) {
+            loadCamera()
+        } else if ((expired || error != null) && pendingCamera != null) {
+            val feedback = when {
+                rejected && status == null -> CameraMessage.BUSY
+                state.camera.switching -> CameraMessage.STILL_SWITCHING
+                else -> CameraMessage.UNCONFIRMED
+            }
+            state = state.copy(camera = state.camera.copy(message = feedback))
+        }
+    }
+
+    private fun reconcileCamera(
+        status: Status,
+        rejected: Boolean = false,
+        previousKind: CameraMode? = state.camera.info?.kind,
+    ): Boolean {
+        val panel = state.camera
+        val info = panel.info ?: return false
+        val request = pendingCamera
+        val instance = status.instanceId
+        if (instance != null && (instance != info.instanceId || request?.let { it.instance != instance } == true)) {
+            pendingCamera = null
+            lastCameraSwitchState = null
+            state = state.copy(camera = CameraPanel(message = CameraMessage.RESTARTED))
+            if (status.camera == null) stopLive()
+            return true
+        }
+        val operation = status.cameraSwitch
+        val operationState = operation?.state
+        val recovered = lastCameraSwitchState == CameraSwitchState.FAILED && operationState == CameraSwitchState.IDLE
+        lastCameraSwitchState = operationState
+        val switching = operationState == CameraSwitchState.SWITCHING
+        var message = panel.message
+        if (request != null) {
+            message = when {
+                operation?.requestId == null && rejected -> CameraMessage.BUSY
+                operation?.requestId == null -> CameraMessage.UNCONFIRMED
+                operation.requestId != request.id -> CameraMessage.BUSY
+                switching -> CameraMessage.STILL_SWITCHING
+                operation.state == CameraSwitchState.FAILED -> cameraError(operation.error)
+                else -> null
+            }
+            if ((rejected && operation?.requestId == null) ||
+                (operation?.requestId != null && (operation.requestId != request.id || !switching))) {
+                pendingCamera = null
+            }
+        }
+        val choice = status.cameraChoice ?: info.choice
+        val options = if (info.options.any { it.choice == choice }) info.options
+            else info.options + CameraOption(choice, available = null)
+        state = state.copy(camera = panel.copy(
+            info = info.copy(choice = choice, options = options, kind = status.camera),
+            switching = switching, message = message, learning = status.learning,
+        ))
+        if (status.camera == null) {
+            stopLive()
+        } else if (previousKind == null) {
+            startLive()
+        }
+        return recovered
+    }
+
+    private fun cameraError(code: String?) = when (code) {
+        "open_failed" -> CameraMessage.OPEN_FAILED
+        "no_frame" -> CameraMessage.NO_FRAME
+        "save_failed" -> CameraMessage.SAVE_FAILED
+        "timeout" -> CameraMessage.TIMEOUT
+        "busy" -> CameraMessage.BUSY
+        else -> CameraMessage.REQUEST_FAILED
     }
 
     fun retryLive() {
@@ -311,12 +584,14 @@ class HomeWatchController(
 
     private fun startLive() {
         val currentApi = api ?: return
-        if (!visible || state.screen != AppScreen.HOME || state.liveLoading || liveStream != null) return
+        if (!visible || state.screen != AppScreen.HOME || state.liveLoading || liveStream != null ||
+            state.camera.info?.let { it.kind == null } == true) return
         val generation = ++liveGeneration
         state = state.copy(liveLoading = true, message = null)
         liveWorker.execute {
             var stream: LiveFrames? = null
             try {
+                if (generation != liveGeneration || !visible || api !== currentApi) return@execute
                 stream = currentApi.openLive()
                 if (generation != liveGeneration || !visible || api !== currentApi) return@execute
                 liveStream = stream
@@ -359,6 +634,7 @@ class HomeWatchController(
     ) {
         val message = messageFor(error)
         if (message == UiMessage.BAD_TOKEN) {
+            invalidateCamera(pairingChanged = true)
             stopLive()
             credentialsStore.clear()
             api = null
@@ -373,6 +649,7 @@ class HomeWatchController(
         if (closed) return
         closed = true
         visible = false
+        invalidateCamera()
         stopLive()
     }
 }

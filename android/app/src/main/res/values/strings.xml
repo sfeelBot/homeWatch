@@ -95,4 +95,27 @@
     <string name="auto_scheduling">Android could not schedule an automatic check</string>
     <string name="auto_storage">Could not save automatic arm settings. Automation is off.</string>
     <string name="auto_result_time">%1$s (%2$s)</string>
+    <string name="camera_title">Camera</string>
+    <string name="camera_auto">Auto</string>
+    <string name="camera_realsense">RealSense</string>
+    <string name="camera_webcam">Webcam %1$s</string>
+    <string name="camera_unavailable">%1$s (unavailable)</string>
+    <string name="camera_rgb_note">Webcam detection is less reliable than depth detection.</string>
+    <string name="camera_no_video">No video from the selected camera.</string>
+    <string name="camera_learning">Learning the camera background…</string>
+    <string name="camera_switching">Switching camera…</string>
+    <string name="camera_still_switching">Still switching. Refresh status to check again.</string>
+    <string name="camera_unconfirmed">Camera change unconfirmed. Check the current selection before retrying.</string>
+    <string name="camera_busy">Another camera change is in progress or superseded this request.</string>
+    <string name="camera_restarted">Server restarted. Check the selected camera.</string>
+    <string name="camera_cooldown">Wait a few seconds before switching cameras again.</string>
+    <plurals name="camera_cooldown_seconds">
+        <item quantity="one">Wait %1$d second before switching cameras again.</item>
+        <item quantity="other">Wait %1$d seconds before switching cameras again.</item>
+    </plurals>
+    <string name="camera_open_failed">Could not open the selected camera.</string>
+    <string name="camera_no_frame">The selected camera produced no video.</string>
+    <string name="camera_save_failed">Could not save the camera selection.</string>
+    <string name="camera_timeout">Camera switch timed out. A hung camera driver may need a server restart.</string>
+    <string name="camera_request_failed">Could not check the camera. Refresh status to try again.</string>
 </resources>
