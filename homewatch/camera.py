@@ -7,6 +7,7 @@ from time import monotonic
 
 log = logging.getLogger(__name__)
 DEADLINE = 5
+RETIRE_DEADLINE = 20
 FIRST_FRAME_TIMEOUT = 3
 RETRY_DELAY = 1
 MIN_CAPTURE_INTERVAL = 1 / 240

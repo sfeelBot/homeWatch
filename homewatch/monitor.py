@@ -266,7 +266,7 @@ class Monitor:
             old_size = frame_size(self._latest) if self._latest is not None else None
             old_learning = self._learning
         if old is not None and old.thread.ident is not None:
-            old.thread.join(camera.DEADLINE)
+            old.thread.join(camera.RETIRE_DEADLINE)
             if old.thread.is_alive():
                 with self._armed_lock:
                     self._finish_locked(transition, None, "timeout")
@@ -292,7 +292,7 @@ class Monitor:
                     owner.stop.set()
                     if self._current_locked(transition):
                         self._generation += 1
-                owner.thread.join(camera.DEADLINE)
+                owner.thread.join(camera.RETIRE_DEADLINE)
                 if owner.thread.is_alive():
                     with self._armed_lock:
                         self._finish_locked(transition, None, "timeout")

@@ -3,7 +3,10 @@
 Personal home-security monitor: Intel RealSense D435i + microphone on a Windows PC,
 with alerts sent to a personal Android app.
 
-Status: early development. Not yet tested on a real phone or with the D435i.
+Status: early development. Server tested with the D435i on a PC (camera switching included); not yet tested on a real phone.
+
+- Source: https://github.com/sfeelBot/homeWatch
+- Signed APK downloads (releases): https://github.com/sfeelBot/homeWatch/releases
 
 ## Layout
 
@@ -13,7 +16,7 @@ Status: early development. Not yet tested on a real phone or with the D435i.
 
 ## Android app
 
-Install the signed APK from the GitHub releases page, or build the debug APK with JDK 17 and install it on a connected phone or emulator:
+Install the signed APK from the [GitHub releases page](https://github.com/sfeelBot/homeWatch/releases), or build the debug APK with JDK 17 and install it on a connected phone or emulator:
 
 ```powershell
 $env:JAVA_HOME='E:\gradle-home\jdks\eclipse_adoptium-17-amd64-windows.2'
@@ -56,6 +59,10 @@ previous camera. If a driver hangs, video stops and the driver may need a server
 restart. Webcam detection is less reliable than depth detection. On USB 2.1, use
 the RealSense 640 × 480 at 6 FPS depth-and-color profile and restart the PC server
 after saving those settings.
+
+Closing a RealSense on USB 2 can take about 5 seconds. A camera switch allows
+up to 20 seconds for a retiring camera to close. Each open and first-frame probe
+attempt has a 5-second deadline.
 
 The synthetic server supports the same camera routes. Use
 `--camera-outcome success|failure|busy` and `--camera-delay SECONDS` to exercise the card.

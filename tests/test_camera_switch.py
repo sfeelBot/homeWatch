@@ -22,15 +22,18 @@ from homewatch.server import Hub, make_admin_app, make_api_app, mjpeg_frames
 
 
 class Camera:
-    def __init__(self, mode):
+    def __init__(self, mode, *, close_delay=0):
         self.frame = (np.full((24, 32), 2000, np.uint16) if mode == "realsense" else None,
                       np.zeros((24, 32, 3), np.uint8))
         self.closed = threading.Event()
+        self.close_delay = close_delay
 
     def read(self):
         return self.frame
 
     def close(self):
+        if self.close_delay:
+            time.sleep(self.close_delay)
         self.closed.set()
 
 
@@ -188,6 +191,66 @@ def test_switch_keeps_probing_same_handle_after_empty_reads(tmp_path, monkeypatc
         assert len(opened) == 2 and opened[-1].reads >= 3
 
 
+def test_switch_waits_for_close_past_probe_deadline(tmp_path, monkeypatch):
+    monkeypatch.setattr(camera, "DEADLINE", .2)
+    monkeypatch.setattr(camera, "RETIRE_DEADLINE", 2, raising=False)
+
+    old = Camera("realsense", close_delay=.5)
+
+    def opener(settings):
+        if settings.mode == "realsense":
+            return old
+        assert old.closed.is_set()
+        return Camera(settings.mode)
+
+    with running_monitor(tmp_path, opener) as (monitor, _, client):
+        old_owner = monitor._owner
+        try:
+            assert post(client, "webcam:0", "request_0001").status_code == 202
+            result = wait_for(lambda: monitor.status() if monitor._transition is None else None)
+            assert result["camera_switch"]["error"] is None
+            assert result["camera_switch"]["state"] == "done"
+            assert result["camera"] == "rgb"
+        finally:
+            old_owner.thread.join(2)
+
+
+@pytest.mark.parametrize("error", ["open_failed", "no_frame"])
+def test_target_failure_rolls_back_after_slow_close(tmp_path, monkeypatch, error):
+    monkeypatch.setattr(camera, "DEADLINE", .2)
+    monkeypatch.setattr(camera, "RETIRE_DEADLINE", 2, raising=False)
+    monkeypatch.setattr(camera, "FIRST_FRAME_TIMEOUT", .05)
+    monkeypatch.setattr(camera, "RETRY_DELAY", 0)
+
+    old = Camera("realsense", close_delay=.3)
+    attempts = []
+
+    def opener(settings):
+        attempts.append(settings.mode)
+        if len(attempts) == 1:
+            return old
+        assert old.closed.is_set()
+        if settings.mode == "realsense":
+            return Camera(settings.mode)
+        if error == "no_frame":
+            source = Camera(settings.mode)
+            source.frame = None
+            return source
+        return None
+
+    with running_monitor(tmp_path, opener) as (monitor, admin, client):
+        old_owner = monitor._owner
+        try:
+            assert post(client, "webcam:0", "request_0001").status_code == 202
+            result = terminal(monitor, "failed")
+            assert result["camera_switch"]["error"] == error
+            assert result["camera_choice"] == "auto" and result["camera"] == "depth"
+            assert attempts == ["realsense", "webcam", "webcam", "realsense"]
+            assert not admin.path.exists()
+        finally:
+            old_owner.thread.join(2)
+
+
 def test_save_failure_rolls_back_without_touching_saved_file_or_learned_background(rig, monkeypatch):
     monitor, admin, client, cameras = rig
     admin.update({"alerts": {"cooldown_s": 0}, "depth": {"warmup_frames": 1}})
@@ -234,7 +297,7 @@ def test_both_open_failures_leave_camera_absent_and_same_choice_recovers(tmp_pat
 @pytest.mark.parametrize("block_release", [False, True])
 def test_blocked_owner_is_abandoned_and_late_cleanup_stays_on_owner_thread(tmp_path, monkeypatch,
                                                                         block_release):
-    monkeypatch.setattr(camera, "DEADLINE", .15)
+    monkeypatch.setattr(camera, "RETIRE_DEADLINE", .15)
     started, release = threading.Event(), threading.Event()
     offset = 0
 
